@@ -1,0 +1,74 @@
+"""--demo shows made-up data and touches nothing outside the process."""
+
+import contextlib
+import io
+import json
+import sqlite3
+import subprocess
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from claude_watch import cli, demo
+
+
+def boom(*_args, **_kwargs):
+    raise AssertionError("--demo must not call this")
+
+
+class DemoTests(unittest.TestCase):
+    def run_demo(self, *argv):
+        out = io.StringIO()
+        with (
+            mock.patch.object(subprocess, "run", boom),
+            mock.patch.object(subprocess, "Popen", boom),
+            mock.patch.object(urllib.request, "urlopen", boom),
+            mock.patch.object(sqlite3, "connect", boom),
+            mock.patch("builtins.open", boom),
+            mock.patch.object(Path, "open", boom),
+            mock.patch.object(Path, "read_text", boom),
+            mock.patch.object(Path, "write_text", boom),
+            mock.patch.object(Path, "iterdir", boom),
+            mock.patch.object(Path, "glob", boom),
+            mock.patch("shutil.which", boom),
+            contextlib.redirect_stdout(out),
+        ):
+            code = cli.main(["--demo", *argv])
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_one_shot_shows_every_box(self):
+        text = self.run_demo("--color", "never")
+        for expected in ("Plan usage", "Sign-in", "Prompt cache", "me@example.com", "work@example.org", "api-server"):
+            self.assertIn(expected, text)
+        self.assertIn("sign-in expired", text)
+        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude auth login", text)
+        self.assertIn("[running]", text)
+        self.assertIn("COLD", text)
+
+    def test_json(self):
+        data = json.loads(self.run_demo("--json"))
+        self.assertEqual([w["used_percent"] for w in data["usage"]["windows"]], [45.0, 20.0, 60.0])
+        self.assertEqual(len(data["auth"]), 2)
+        self.assertTrue(any(s["subagents"] for s in data["sessions"]))
+
+    def test_tmux_line(self):
+        self.assertIn("45%", self.run_demo("--tmux"))
+
+    def test_usage_only(self):
+        self.assertIn("pace", self.run_demo("--usage-only", "--color", "never"))
+
+    def test_selected_row_exists(self):
+        ids = cli.selectable_ids(demo.tree(demo.usage_view(demo_now()).fetched_at))
+        self.assertIn(demo.SELECTED, ids)
+
+
+def demo_now():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
+
+
+if __name__ == "__main__":
+    unittest.main()

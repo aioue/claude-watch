@@ -1,0 +1,20 @@
+// markdownlint-cli config.
+// Run: markdownlint --dot "**/*.md"
+{
+  "default": true,
+  // Rules and docs keep one bullet or paragraph per line: wrapping makes diffs noisy
+  // and agents read long lines fine.
+  "MD013": false,
+  // Compact tables (`| a | b |` without padding) are the house style; aligning pipes
+  // rewrites every row when one cell changes.
+  "MD060": false,
+  // Bold lead-ins ("**Gotchas**", "**Never:**") label short blocks inside a section;
+  // promoting them to headings would bloat the rule outline.
+  "MD036": false,
+  // Repeated subsection names ("Notes", "Usage") under different parents are fine.
+  "MD024": { "siblings_only": true },
+  // Tabs inside code blocks are copied from real files (e.g. /etc/network/interfaces).
+  "MD010": { "code_blocks": false },
+  // Runbooks keep step numbers running across subheadings (steps 4-6 under a new heading).
+  "MD029": false
+}

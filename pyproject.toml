@@ -1,0 +1,22 @@
+[project]
+name = "claude-watch"
+version = "0.1.0"
+description = "Terminal monitor of Claude Code prompt-cache countdowns, plan usage and sign-in expiry"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+claude-watch = "claude_watch.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
