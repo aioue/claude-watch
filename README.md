@@ -112,7 +112,7 @@ Session and weekly usage, as on the app's usage page: percent used and when each
 - The countdown on weekly rows is red with under 12 hours left and orange with under 2 days.
 - **Pace:** once 15 minutes of the 5-hour Session, or 6 hours of a 7-day window, have passed, the row projects the percent used at reset from the time elapsed (`used × window length / elapsed`) and shows `pace 78%` (green under 90, orange up to 100). If the projection passes 100 it shows a red `hits 100% ~05:40`, the time the current rate reaches 100%. Nothing is shown for a window that is unknown, already at 100%, or too young. On a narrow box the countdown is dropped before the pace.
 - The top-right note shows when the numbers were fetched and when the next refresh is due, or `from Claude Code status line` and its time when they came from the [status line capture](#claude-code-status-line-plan-usage-with-no-requests).
-- Usage refreshes every 5 minutes (`--usage-interval`). A rate limit (HTTP 429) or other failure keeps the last numbers on screen with a `WARNING` line and pauses new requests until the back-off time (the `Retry-After` header, or one interval).
+- Usage refreshes every 5 minutes (`--usage-interval`; lower values are raised to 300, since the endpoint rate limits hard). A failure keeps the last numbers on screen with a `WARNING` line and pauses new requests. After a rate limit (HTTP 429) the wait doubles on each consecutive 429 (5 min, 10, 20 ... up to 4 hours), or the `Retry-After` time when that is longer. The count is saved in the usage cache so a restart keeps it, and one successful fetch resets it. Other failures wait one interval.
 
 ### Sign-in
 

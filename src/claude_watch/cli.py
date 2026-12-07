@@ -1804,7 +1804,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=plan_usage.DEFAULT_INTERVAL,
         metavar="SECONDS",
-        help="seconds between real usage requests (default 300)",
+        help="seconds between real usage requests (default 300; lower values are raised to 300, "
+        "and repeated HTTP 429s back off up to 4 hours)",
     )
     parser.add_argument(
         "--usage-cache", type=Path, default=plan_usage.DEFAULT_CACHE, help="where usage numbers are cached"
@@ -1830,6 +1831,9 @@ def main(argv: list[str] | None = None) -> int:
         help="show made-up sessions, usage and sign-ins; reads no files and makes no network or subprocess calls",
     )
     args = parser.parse_args(argv)
+    # The usage endpoint rate limits hard, so polling faster than the default is never allowed (get_usage
+    # clamps too); clamp here as well so the "next refresh" note and the sign-in re-read use the real value.
+    args.usage_interval = max(args.usage_interval, plan_usage.MIN_INTERVAL)
     demo = None
     demo_start = datetime.now(UTC)
     if args.demo:

@@ -6,7 +6,9 @@ Claude config directory. It is kept in memory for one request. It is never print
 or written to disk. Only the usage response is cached.
 
 The endpoint is undocumented and rate limits aggressively, so results are cached and a
-429 response backs off until the Retry-After time (or one interval if the header is missing).
+429 response backs off exponentially: one interval, then double for each further 429 in a row up to
+4 hours, or the Retry-After time when that is longer. The failure count is saved with the cache, so a
+restart keeps the back-off, and one successful fetch resets it.
 Claude Code's own status line also reports the same limits (`claude-watch --statusline` saves
 them); a recent capture is used instead of asking the endpoint at all.
 """
@@ -31,6 +33,12 @@ USAGE_BETA = "oauth-2025-04-20"
 USER_AGENT = "claude-code/2.1.290"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 DEFAULT_INTERVAL = 300  # seconds between real requests
+# Never poll faster than this, whatever --usage-interval says: the endpoint is undocumented and rate limits
+# hard, and a 429 can last hours. Slower is allowed.
+MIN_INTERVAL = DEFAULT_INTERVAL
+# After consecutive 429s the wait doubles (interval, 2x, 4x ...) up to this cap, so a long limit is not
+# probed every five minutes. A larger Retry-After from the server still wins.
+MAX_BACKOFF = 4 * 3600
 DEFAULT_CACHE = Path.home() / ".cache" / "claude-watch" / "usage.json"
 # Plan limits Claude Code hands to the statusLine command (`claude-watch --statusline`), saved beside the cache.
 STATUSLINE_NAME = "statusline.json"
@@ -361,6 +369,17 @@ def _prefer_statusline(
     return UsageView(_overlay(base, windows), captured_at, source=STATUSLINE_SOURCE)
 
 
+def backoff_seconds(failures: int, interval: int, retry_after: int | None = None) -> int:
+    """Seconds to wait after the `failures`-th 429 in a row: doubled per failure, capped, or Retry-After if larger."""
+    doubled = interval * 2 ** min(max(failures - 1, 0), 16)  # the min() only keeps the number small
+    return max(min(doubled, max(MAX_BACKOFF, interval)), retry_after or 0)
+
+
+def _format_wait(seconds: int) -> str:
+    minutes = max(round(seconds / 60), 1)
+    return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
 def get_usage(
     now: datetime,
     cache: Path = DEFAULT_CACHE,
@@ -372,13 +391,16 @@ def get_usage(
 
     Any failure keeps the last good numbers on screen with a WARNING. A 429 or any other
     failure also blocks new requests until the back-off time, so repeated refreshes never
-    hammer the endpoint or the Keychain.
+    hammer the endpoint or the Keychain. Consecutive 429s double the wait (see backoff_seconds);
+    other failures wait one interval and leave the 429 count alone.
     """
+    interval = max(interval, MIN_INTERVAL)
     if cache == DEFAULT_CACHE:
         migrate_legacy_cache(cache, LEGACY_CACHE)
     record = _load_cache(cache)
     fetched_at = _parse_iso(record.get("fetched_at"))
     blocked_until = _parse_iso(record.get("blocked_until"))
+    failures = record.get("failures") if isinstance(record.get("failures"), int) else 0
     saved = record.get("data") if isinstance(record.get("data"), dict) else None
     last_good = parse_usage(saved) if saved is not None else None
     empty = _EMPTY
@@ -399,10 +421,13 @@ def get_usage(
     try:
         data = fetch(read())
     except RateLimited as error:
-        retry = now + timedelta(seconds=error.retry_after or interval)
-        _save_cache(cache, {**record, "blocked_until": retry.isoformat()})
+        failures = max(failures, 0) + 1
+        wait = backoff_seconds(failures, interval, error.retry_after)
+        retry = now + timedelta(seconds=wait)
+        _save_cache(cache, {**record, "blocked_until": retry.isoformat(), "failures": failures})
         shown = f"showing data from {_clock(fetched_at)}" if fetched_at else "no earlier data"
-        warning = f"WARNING: {error}; {shown}; next try after {_clock(retry)}"
+        streak = f"{failures} in a row, " if failures > 1 else ""
+        warning = f"WARNING: {error}; {shown}; {streak}waiting {_format_wait(wait)}, next try after {_clock(retry)}"
         return UsageView(last_good or empty, fetched_at, warning)
     except UsageError as error:
         retry = now + timedelta(seconds=interval)
@@ -410,5 +435,5 @@ def get_usage(
         warning = f"WARNING: {error}; next try after {_clock(retry)}"
         return UsageView(last_good or empty, fetched_at, warning)
 
-    _save_cache(cache, {"fetched_at": now.isoformat(), "data": data, "blocked_until": None})
+    _save_cache(cache, {"fetched_at": now.isoformat(), "data": data, "blocked_until": None, "failures": 0})
     return UsageView(parse_usage(data), now)

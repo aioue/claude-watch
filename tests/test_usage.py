@@ -498,5 +498,106 @@ class StatuslineCommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class BackoffTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cache = Path(self._tmp.name) / "usage.json"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def limited(self, now, retry_after=None):
+        return pu.get_usage(
+            now, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(error=pu.RateLimited(retry_after))
+        )
+
+    def saved(self):
+        return json.loads(self.cache.read_text())
+
+    def test_wait_doubles_then_caps_at_four_hours(self):
+        waits = [pu.backoff_seconds(n, 300) for n in range(1, 10)]
+        self.assertEqual(waits[:5], [300, 600, 1200, 2400, 4800])
+        self.assertEqual(waits[-1], 4 * 3600)
+        self.assertEqual(pu.backoff_seconds(500, 300), 4 * 3600)  # no overflow games
+
+    def test_retry_after_wins_only_when_larger(self):
+        self.assertEqual(pu.backoff_seconds(1, 300, 900), 900)
+        self.assertEqual(pu.backoff_seconds(3, 300, 100), 1200)
+        self.assertEqual(pu.backoff_seconds(12, 300, 6 * 3600), 6 * 3600)  # server may exceed the cap
+
+    def test_consecutive_429s_wait_longer_each_time(self):
+        now = NOW
+        for failures, wait in ((1, 300), (2, 600), (3, 1200)):
+            view = self.limited(now)
+            record = self.saved()
+            self.assertEqual(record["failures"], failures)
+            blocked = datetime.fromisoformat(record["blocked_until"])
+            self.assertEqual(blocked - now, timedelta(seconds=wait))
+            self.assertIn("next try after", view.warning)
+            now = blocked  # the next real attempt is when the block ends
+        self.assertIn("3 in a row", view.warning)
+        self.assertIn("waiting 20m", view.warning)
+
+    def test_first_429_has_no_streak_text(self):
+        self.assertNotIn("in a row", self.limited(NOW).warning)
+
+    def test_no_request_while_blocked(self):
+        self.limited(NOW)
+        fetch = FakeFetch(SAMPLE)
+        pu.get_usage(NOW + timedelta(seconds=299), self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        self.assertEqual(fetch.calls, 0)
+
+    def test_count_survives_a_restart(self):
+        self.limited(NOW)
+        self.limited(NOW + timedelta(seconds=300))
+        # a new process only has the file
+        self.assertEqual(self.saved()["failures"], 2)
+        self.limited(NOW + timedelta(seconds=900))
+        self.assertEqual(self.saved()["failures"], 3)
+
+    def test_success_resets_the_count(self):
+        self.limited(NOW)
+        later = NOW + timedelta(seconds=300)
+        pu.get_usage(later, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(SAMPLE))
+        self.assertEqual(self.saved()["failures"], 0)
+        self.limited(later + timedelta(seconds=400))
+        self.assertEqual(self.saved()["failures"], 1)
+
+    def test_other_errors_wait_one_interval_and_keep_the_count(self):
+        self.limited(NOW)
+        self.limited(NOW + timedelta(seconds=300))
+        later = NOW + timedelta(seconds=900)
+        pu.get_usage(later, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(error=pu.UsageError("boom")))
+        record = self.saved()
+        self.assertEqual(record["failures"], 2)
+        self.assertEqual(datetime.fromisoformat(record["blocked_until"]) - later, timedelta(seconds=300))
+
+    def test_old_cache_without_a_count_still_works(self):
+        self.cache.write_text(json.dumps({"fetched_at": NOW.isoformat(), "data": SAMPLE, "blocked_until": None}))
+        self.limited(NOW + timedelta(minutes=10))
+        self.assertEqual(self.saved()["failures"], 1)
+
+    def test_interval_below_the_minimum_is_raised(self):
+        pu.get_usage(NOW, self.cache, 10, read=lambda: FAKE_TOKEN, fetch=FakeFetch(SAMPLE))
+        fetch = FakeFetch(SAMPLE)
+        pu.get_usage(NOW + timedelta(seconds=60), self.cache, 10, read=lambda: FAKE_TOKEN, fetch=fetch)
+        self.assertEqual(fetch.calls, 0)
+
+    def test_cli_clamps_usage_interval(self):
+        seen = {}
+
+        def fake_usage(now, cache, interval, *a, **k):
+            seen["interval"] = interval
+            return pu.UsageView(pu._EMPTY, None)
+
+        with (
+            mock.patch.object(cw.plan_usage, "get_usage", fake_usage),
+            mock.patch.object(cw, "calibrate_session", return_value=None),
+            mock.patch("sys.stdout", new_callable=__import__("io").StringIO),
+        ):
+            cw.main(["--usage-interval", "5", "--usage-only", "--no-auth", "--usage-cache", str(self.cache)])
+        self.assertEqual(seen["interval"], 300)
+
+
 if __name__ == "__main__":
     unittest.main()
