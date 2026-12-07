@@ -489,3 +489,13 @@ class HeadingTitleTests(unittest.TestCase):
         self.assertEqual(cw._strip_heading("### Plan"), "Plan")
         self.assertEqual(cw._strip_heading("#hashtag stays"), "#hashtag stays")
         self.assertEqual(cw._strip_heading("Fix #12"), "Fix #12")
+
+
+class VersionFooterTests(unittest.TestCase):
+    def test_version_sits_at_the_right_of_the_first_legend_line(self):
+        from claude_watch import __version__
+
+        for width in (60, 100, 179):
+            line = cw._legend(None, width)[0]
+            self.assertTrue(line.rstrip().endswith(f"v{__version__}"), (width, line))
+            self.assertLessEqual(cw.visible_width(line), width)

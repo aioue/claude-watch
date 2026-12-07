@@ -10,7 +10,7 @@
 
 ## Versioning policy
 
-Semver. While the major version is 0, bump the minor for features and flag changes (even breaking ones), and the patch for fixes.
+Semver, from 1.0.0. Bump the major for breaking changes to flags or to output other tools read (`--json`, `--tmux`, `--statusline`), the minor for features, and the patch for fixes.
 
 ## Release
 

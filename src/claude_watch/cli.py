@@ -1121,9 +1121,14 @@ def _legend(cal: estimate.Calibration | None, width: int) -> list[str]:
             "WARM-UP ≈ share of the 5-hour session to re-warm "
             f"(estimated from {cal.turns} turns this window; assumes cost-weighted limits)"
         )
+    version = f"v{__version__}"
     lines: list[str] = []
     for paragraph in (f"TIME = left until expiry · ├─ subagent · {TTL_DROP_FLAG} cache TTL dropped from 1h", warmup):
-        lines += textwrap.wrap(paragraph, max(width - 2, 10), initial_indent="  ", subsequent_indent="    ")
+        # The first line is wrapped short enough to leave room for the version at its right end.
+        wrap = max(width - 2 - (0 if lines else len(version) + 2), 10)
+        lines += textwrap.wrap(paragraph, wrap, initial_indent="  ", subsequent_indent="    ")
+    if lines and visible_width(lines[0]) + len(version) + 2 <= width:
+        lines[0] += " " * (width - visible_width(lines[0]) - len(version)) + version
     return [truncate(line, width) for line in lines]
 
 
