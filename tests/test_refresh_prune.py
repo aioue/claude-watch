@@ -21,7 +21,7 @@ class UsageNoteTests(unittest.TestCase):
         fetched = NOW - timedelta(seconds=60)
         text = cw._usage_note(usage_view(fetched), NOW, 300)
         clock = lambda moment: moment.astimezone().strftime("%H:%M")  # noqa: E731
-        self.assertEqual(text, f"fetched {clock(fetched)} · next {clock(fetched + timedelta(seconds=300))}")
+        self.assertEqual(text, f"fetched {clock(fetched)} · next {clock(fetched + timedelta(seconds=300))} (4m 00s)")
 
     def test_due_now_when_overdue(self):
         text = cw._usage_note(usage_view(NOW - timedelta(seconds=400)), NOW, 300)

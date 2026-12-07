@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1419,7 +1420,8 @@ def _usage_note(view: plan_usage.UsageView, now: datetime, interval: int) -> str
     if view.source:
         return f"{view.source} {_clock(view.fetched_at)}"
     due = view.fetched_at + timedelta(seconds=interval)
-    upcoming = f"next {_clock(due)}" if due > now else "refresh due now"
+    left = math.ceil((due - now).total_seconds())  # rounded up, so it never reads 0s before it is due
+    upcoming = f"next {_clock(due)} ({format_duration(left)})" if due > now else "refresh due now"
     return f"fetched {_clock(view.fetched_at)} · {upcoming}"
 
 
