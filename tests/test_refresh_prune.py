@@ -23,6 +23,18 @@ class UsageNoteTests(unittest.TestCase):
         clock = lambda moment: moment.astimezone().strftime("%H:%M")  # noqa: E731
         self.assertEqual(text, f"fetched {clock(fetched)} · next {clock(fetched + timedelta(seconds=300))} (4m 00s)")
 
+    def test_backoff_retry_time_replaces_the_interval(self):
+        fetched = NOW - timedelta(seconds=600)
+        view = pu.UsageView(usage_view(fetched).windows, fetched, "WARNING: x", retry_at=NOW + timedelta(seconds=1200))
+        text = cw._usage_note(view, NOW, 300)
+        self.assertTrue(text.endswith("(20m 00s)"), text)
+        self.assertIn("· retry ", text)
+
+    def test_backoff_before_any_fetch(self):
+        view = pu.UsageView((), None, "WARNING: x", retry_at=NOW + timedelta(seconds=90))
+        self.assertEqual(cw._usage_note(view, NOW, 300).split(" · ")[0], "not fetched yet")
+        self.assertTrue(cw._usage_note(view, NOW, 300).endswith("(1m 30s)"))
+
     def test_due_now_when_overdue(self):
         text = cw._usage_note(usage_view(NOW - timedelta(seconds=400)), NOW, 300)
         self.assertTrue(text.endswith("refresh due now"))

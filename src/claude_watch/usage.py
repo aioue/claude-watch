@@ -76,6 +76,7 @@ class UsageView:
     fetched_at: datetime | None  # when the data was fetched (or captured), None if never
     warning: str | None = None
     source: str | None = None  # where the numbers came from when not the endpoint, for the box note
+    retry_at: datetime | None = None  # set while backing off after a failure: the next fetch waits until then
 
 
 def _find_string(obj: object, key: str) -> str | None:
@@ -469,7 +470,7 @@ def get_usage(
 
     if blocked_until is not None and now < blocked_until:
         warning = f"WARNING: usage not refreshed; next try after {_clock(blocked_until)}"
-        return UsageView(last_good or empty, fetched_at, warning)
+        return UsageView(last_good or empty, fetched_at, warning, retry_at=blocked_until)
 
     try:
         data = fetch(read())
@@ -481,12 +482,12 @@ def get_usage(
         shown = f"showing data from {_clock(fetched_at)}" if fetched_at else "no earlier data"
         streak = f"{failures} in a row, " if failures > 1 else ""
         warning = f"WARNING: {error}; {shown}; {streak}waiting {_format_wait(wait)}, next try after {_clock(retry)}"
-        return UsageView(last_good or empty, fetched_at, warning)
+        return UsageView(last_good or empty, fetched_at, warning, retry_at=retry)
     except UsageError as error:
         retry = now + timedelta(seconds=interval)
         _save_cache(cache, {**record, "blocked_until": retry.isoformat()})
         warning = f"WARNING: {error}; next try after {_clock(retry)}"
-        return UsageView(last_good or empty, fetched_at, warning)
+        return UsageView(last_good or empty, fetched_at, warning, retry_at=retry)
 
     _save_cache(cache, {"fetched_at": now.isoformat(), "data": data, "blocked_until": None, "failures": 0})
     return UsageView(parse_usage(data), now)

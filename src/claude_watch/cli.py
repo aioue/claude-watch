@@ -1415,14 +1415,19 @@ def _week_countdown_colour(remaining_seconds: int) -> str | None:
 
 def _usage_note(view: plan_usage.UsageView, now: datetime, interval: int) -> str:
     """The Plan usage box's right note: when it was fetched and when the next fetch is due."""
-    if view.fetched_at is None:
-        return "not fetched yet · refreshes on the next poll"
-    if view.source:
+    if view.source and view.fetched_at is not None:
         return f"{view.source} {_clock(view.fetched_at)}"
-    due = view.fetched_at + timedelta(seconds=interval)
+    # While backing off after a 429 or an error, the next fetch is the retry time, not fetched + interval.
+    if view.retry_at is not None and view.retry_at > now:
+        due, label = view.retry_at, "retry"
+    elif view.fetched_at is not None:
+        due, label = view.fetched_at + timedelta(seconds=interval), "next"
+    else:
+        return "not fetched yet · refreshes on the next poll"
     left = math.ceil((due - now).total_seconds())  # rounded up, so it never reads 0s before it is due
-    upcoming = f"next {_clock(due)} ({format_duration(left)})" if due > now else "refresh due now"
-    return f"fetched {_clock(view.fetched_at)} · {upcoming}"
+    upcoming = f"{label} {_clock(due)} ({format_duration(left)})" if due > now else "refresh due now"
+    fetched = f"fetched {_clock(view.fetched_at)}" if view.fetched_at is not None else "not fetched yet"
+    return f"{fetched} · {upcoming}"
 
 
 BAR_CELLS = 20

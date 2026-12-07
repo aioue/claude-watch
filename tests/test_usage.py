@@ -665,3 +665,18 @@ class BackoffTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetryAtTests(unittest.TestCase):
+    def test_a_429_sets_retry_at_and_a_blocked_call_keeps_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "usage.json"
+            now = datetime(2026, 12, 7, 8, 0, tzinfo=UTC)
+
+            def limited(_token):
+                raise pu.RateLimited(None)
+
+            view = pu.get_usage(now, cache, 300, fetch=limited, read=lambda: "t")
+            self.assertEqual(view.retry_at, now + timedelta(seconds=300))
+            later = pu.get_usage(now + timedelta(seconds=60), cache, 300, fetch=limited, read=lambda: "t")
+            self.assertEqual(later.retry_at, now + timedelta(seconds=300))
