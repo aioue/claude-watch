@@ -32,6 +32,21 @@ class TokenTests(unittest.TestCase):
         patch = mock.patch.object(pu.sys, "platform", "darwin")  # the Keychain path
         patch.start()
         self.addCleanup(patch.stop)
+        env = {k: v for k, v in pu.os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+        env_patch = mock.patch.dict(pu.os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def service_for(self, config_dir: str) -> tuple[str, list]:
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            return completed(json.dumps({"accessToken": FAKE_TOKEN}))
+
+        with mock.patch.dict(pu.os.environ, {"CLAUDE_CONFIG_DIR": config_dir}):
+            pu.read_token(runner=runner)
+        return calls[0][3], calls
 
     def test_token_found_in_nested_keychain_json(self):
         payload = json.dumps({"claudeAiOauth": {"accessToken": FAKE_TOKEN, "refreshToken": "r"}})
@@ -46,6 +61,48 @@ class TokenTests(unittest.TestCase):
 
         pu.read_token(runner=runner)
         self.assertEqual(seen["args"], ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"])
+
+    def test_empty_config_dir_is_the_default_service(self):
+        service, _ = self.service_for("")
+        self.assertEqual(service, "Claude Code-credentials")
+
+    def test_config_dir_service_is_a_hash_of_the_literal_string(self):
+        # Vectors from sha256 of the literal string; the same scheme matched two real Keychain items.
+        service, _ = self.service_for("/home/user/.claude-work")
+        self.assertEqual(service, "Claude Code-credentials-174d0719")
+        self.assertEqual(pu.keychain_service("/home/user/.claude-two"), "Claude Code-credentials-4fe669e1")
+
+    def test_hash_input_is_not_expanded_or_normalised_of_slashes(self):
+        self.assertEqual(pu.keychain_service("/home/user/.claude-work/"), "Claude Code-credentials-aafbe2e8")
+        self.assertNotEqual(
+            pu.keychain_service("~/.claude-work"), pu.keychain_service(str(Path.home() / ".claude-work"))
+        )
+
+    def test_hash_input_is_nfc_normalised(self):
+        self.assertEqual(pu.keychain_service("/h/caf\u00e9"), pu.keychain_service("/h/cafe\u0301"))
+
+    def test_missing_per_dir_item_names_the_home_and_login_and_never_falls_back(self):
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            return completed("", returncode=44)
+
+        home = str(Path.home() / ".claude-work")
+        with (
+            mock.patch.dict(pu.os.environ, {"CLAUDE_CONFIG_DIR": home}),
+            self.assertRaises(pu.UsageError) as caught,
+        ):
+            pu.read_token(runner=runner)
+        message = str(caught.exception)
+        self.assertIn(pu.keychain_service(home), message)
+        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude auth login", message)
+        self.assertEqual(len(calls), 1)  # no second lookup of the default item
+        self.assertNotIn('Claude Code-credentials"', repr(calls))
+
+    def test_missing_default_item_suggests_plain_login(self):
+        with self.assertRaisesRegex(pu.UsageError, "`claude auth login`"):
+            pu.read_token(runner=lambda *a, **k: completed("", returncode=44))
 
     def test_denied_access_error_does_not_echo_the_output(self):
         with self.assertRaises(pu.UsageError) as caught:

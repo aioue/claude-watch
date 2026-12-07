@@ -22,12 +22,15 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from . import auth as claude_auth
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
@@ -119,18 +122,36 @@ def read_credentials_file(config_dir: Path | None = None) -> str:
     return token
 
 
+def keychain_service(config_dir: str | None) -> str:
+    """The Keychain service Claude Code stores a CLAUDE_CONFIG_DIR's sign-in under.
+
+    Unset or empty is the default login, "Claude Code-credentials". Any other value gets
+    "Claude Code-credentials-" plus the first 8 hex digits of the SHA-256 of that string, NFC-normalised
+    and otherwise exactly as set: not ~-expanded, not resolved, no trailing slash added or removed
+    (~/.claude-x and ~/.claude-x/ are different items). Checked against the items of two signed-in homes.
+    """
+    if not config_dir:
+        return KEYCHAIN_SERVICE
+    digest = hashlib.sha256(unicodedata.normalize("NFC", config_dir).encode("utf-8")).hexdigest()[:8]
+    return f"{KEYCHAIN_SERVICE}-{digest}"
+
+
 def read_token(
-    service: str = KEYCHAIN_SERVICE,
+    service: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> str:
     """The OAuth access token: from the Keychain on macOS, from the credentials file elsewhere.
 
-    Never echoes the stored contents.
+    On macOS the item is the one for the account CLAUDE_CONFIG_DIR names (see keychain_service), never
+    the default login's as a fallback. Never echoes the stored contents.
     """
     if sys.platform != "darwin":
         return read_credentials_file()
     if runner is subprocess.run and shutil.which("security") is None:
         raise UsageError("could not run `security` to read the Keychain")
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if service is None:
+        service = keychain_service(config_dir)
     try:
         result = runner(
             ["security", "find-generic-password", "-s", service, "-w"],
@@ -142,7 +163,12 @@ def read_token(
     except OSError, subprocess.TimeoutExpired:
         raise UsageError("could not run `security` to read the Keychain") from None
     if result.returncode != 0:
-        raise UsageError(f"Keychain item '{service}' not found, or access was not allowed")
+        account = account_key(config_dir)
+        home = Path(account) if account else claude_auth.DEFAULT_CONFIG
+        raise UsageError(
+            f"Keychain item '{service}' for {claude_auth.tilde(home)} not found, or access was not allowed; "
+            f"sign in with `{claude_auth.login_command(home)}`"
+        )
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError, TypeError:

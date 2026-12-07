@@ -180,7 +180,7 @@ Sessions started by a T3 Code thread have no Claude parent transcript. They are 
 
 ## Platform notes
 
-**macOS.** The plan usage numbers need the token Claude Code keeps in the Keychain (`Claude Code-credentials`). The first run asks you to allow `security` to read it. Alerts use `osascript`, and `y` copies with `pbcopy`.
+**macOS.** The plan usage numbers need the token Claude Code keeps in the Keychain: `Claude Code-credentials` for the default login, or `Claude Code-credentials-<8 hex>` (the first 8 hex digits of the SHA-256 of the `CLAUDE_CONFIG_DIR` string, exactly as set) when `CLAUDE_CONFIG_DIR` names another home. claude-watch reads the item for the account its own `CLAUDE_CONFIG_DIR` names, never the default one as a fallback; a missing item says which home to sign in. The first run asks you to allow `security` to read it. Alerts use `osascript`, and `y` copies with `pbcopy`.
 
 **Linux.** The token is read from `.credentials.json` in `$CLAUDE_CONFIG_DIR`, else `~/.claude`. Alerts use `notify-send`. `y` copies with `wl-copy`, `xclip` or `xsel`, whichever is installed.
 
