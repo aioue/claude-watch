@@ -123,7 +123,7 @@ class TtlDropTests(unittest.TestCase):
     def test_marker_follows_the_time_in_orange(self):
         dropped = cw.TreeNode(row(st=state(200, previous=3600)))
         plain = cw.render_tree([dropped], NOW, False, 100, cal=CAL).split("\n")[3]
-        self.assertRegex(plain, r"^\| 3m 20s ↓5m\s+WARM")
+        self.assertRegex(plain, r"^\|  3m 20s ↓5m\s+WARM")
         coloured = cw.render_tree([dropped], NOW, True, 100, cal=CAL)
         self.assertIn(f"{cw.ORANGE}↓5m{cw.RESET}", coloured)
         for other in (state(200, ttl=3600, previous=3600), state(200, previous=300), state(200)):

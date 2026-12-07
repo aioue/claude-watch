@@ -924,7 +924,8 @@ def _line(
     if state is None:
         time_col = ""
     elif state.warm:
-        time_col = format_duration(state.remaining_seconds)
+        # A blank where cold rows put their "-", so the digits of warm and cold rows line up.
+        time_col = f" {format_duration(state.remaining_seconds)}"
     else:
         time_col = f"-{format_duration(state.remaining_seconds)}"
     paint = _colour_for(state) if colour else None

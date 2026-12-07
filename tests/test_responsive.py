@@ -179,8 +179,8 @@ class ColumnTests(unittest.TestCase):
     def test_under_60_is_time_pill_and_title_only(self):
         lines = self.table(45)
         self.assertEqual(lines[1].split(), ["|", "TIME", "S", "TITLE", "|"])
-        self.assertRegex(lines[3], r"^\| 50m 00s\s+W 日本語")
-        self.assertRegex(lines[4], r"^\| 3m 20s ↓5m\s+W ├─ ")
+        self.assertRegex(lines[3], r"^\|  50m 00s\s+W 日本語")
+        self.assertRegex(lines[4], r"^\|  3m 20s ↓5m\s+W ├─ ")
         self.assertRegex(lines[5], r"^\| -1m 30s\s+C ├─ ")
         self.assertNotIn("WARM ", "\n".join(lines))
         self.assertNotIn("≈", "\n".join(lines[2:8]))
