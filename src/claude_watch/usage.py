@@ -51,8 +51,6 @@ STATUSLINE_SOURCE = "from Claude Code status line"
 # The status line's `rate_limits` key for each window it carries, and the label the Plan usage box shows.
 # It has no per-model weekly window, so Fable (and any other scoped limit) only ever comes from the endpoint.
 STATUSLINE_WINDOWS = (("five_hour", "Session"), ("seven_day", "Week"))
-# This tool was called cache-watch before it was published; its cache lives here.
-LEGACY_CACHE = Path.home() / ".cache" / "cache-watch" / "usage.json"
 
 
 class UsageError(Exception):
@@ -252,20 +250,6 @@ def _load_cache(path: Path) -> dict:
 _EMPTY = tuple(Window(label, None, None) for label in ("Session", "Week"))
 
 
-def migrate_legacy_cache(cache: Path = DEFAULT_CACHE, legacy: Path = LEGACY_CACHE) -> None:
-    """One-time copy of the old cache-watch usage.json, so an upgrade keeps its numbers and back-off.
-
-    Only when the new file is missing; never overwrites. Best effort: a failure just means a fresh fetch.
-    """
-    if cache.exists() or not legacy.is_file():
-        return
-    try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(legacy, cache)
-    except OSError:
-        pass
-
-
 def _save_cache(path: Path, record: dict) -> None:
     """Write the cache atomically. The record holds usage numbers and times, never a token."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -284,8 +268,6 @@ def read_cached(cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> Usa
     For callers that must be fast and silent (the --tmux status line). None when nothing is cached.
     A recent status-line capture beats older endpoint numbers here too.
     """
-    if cache == DEFAULT_CACHE:
-        migrate_legacy_cache(cache, LEGACY_CACHE)
     record = _load_cache(cache)
     saved = record.get("data") if isinstance(record.get("data"), dict) else None
     base = parse_usage(saved) if saved is not None else _EMPTY
@@ -436,8 +418,6 @@ def get_usage(
     other failures wait one interval and leave the 429 count alone.
     """
     interval = max(interval, MIN_INTERVAL)
-    if cache == DEFAULT_CACHE:
-        migrate_legacy_cache(cache, LEGACY_CACHE)
     record = _load_cache(cache)
     fetched_at = _parse_iso(record.get("fetched_at"))
     blocked_until = _parse_iso(record.get("blocked_until"))

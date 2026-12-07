@@ -115,43 +115,6 @@ class CredentialsFileTests(unittest.TestCase):
             pu.read_credentials_file(self.dir)
 
 
-class LegacyCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
-        self.legacy = self.base / "cache-watch-old" / "usage.json"
-        self.new = self.base / "claude-watch-new" / "usage.json"
-        self.legacy.parent.mkdir()
-        self.legacy.write_text('{"old": true}')
-
-    def test_copies_the_old_cache_when_the_new_one_is_missing(self):
-        pu.migrate_legacy_cache(self.new, self.legacy)
-        self.assertEqual(self.new.read_text(), '{"old": true}')
-        self.assertTrue(self.legacy.exists())  # copied, not moved
-
-    def test_never_overwrites_an_existing_new_cache(self):
-        self.new.parent.mkdir()
-        self.new.write_text('{"new": true}')
-        pu.migrate_legacy_cache(self.new, self.legacy)
-        self.assertEqual(self.new.read_text(), '{"new": true}')
-
-    def test_nothing_to_do_without_a_legacy_file(self):
-        self.legacy.unlink()
-        pu.migrate_legacy_cache(self.new, self.legacy)
-        self.assertFalse(self.new.exists())
-
-    def test_default_cache_read_triggers_the_migration(self):
-        record = {"fetched_at": "2026-12-07T05:00:00+00:00", "data": {}, "blocked_until": None}
-        self.legacy.write_text(json.dumps(record))
-        with (
-            mock.patch.object(pu, "DEFAULT_CACHE", self.new),
-            mock.patch.object(pu, "LEGACY_CACHE", self.legacy),
-        ):
-            pu.read_cached(self.new)
-        self.assertTrue(self.new.exists())
-
-
 class ParseTests(unittest.TestCase):
     def test_session_and_week_windows(self):
         session, week = pu.parse_usage(SAMPLE)
@@ -545,7 +508,7 @@ class StatuslineAccountTests(StatuslineTests):
         )
         for env in ({}, {"CLAUDE_CONFIG_DIR": self.work()}):
             with mock.patch.dict("os.environ", env), contextlib.redirect_stdout(io.StringIO()):
-                cw.run_statusline(mock.Mock(usage_cache=self.cache), [], stdin=io.StringIO(body))
+                cw.run_statusline(mock.Mock(usage_cache=self.cache), stdin=io.StringIO(body))
         self.assertTrue(self.capture.exists())
         self.assertTrue(pu.statusline_path(self.cache, self.work()).exists())
 
@@ -565,7 +528,7 @@ class StatuslineCommandTests(unittest.TestCase):
         args = mock.Mock(usage_cache=self.cache)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = cw.run_statusline(args, [], stdin=io.StringIO(text))
+            code = cw.run_statusline(args, stdin=io.StringIO(text))
         return code, out.getvalue()
 
     def test_saves_and_prints_session_and_week(self):

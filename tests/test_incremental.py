@@ -225,28 +225,28 @@ class WatchChangeTests(TempCase):
         self.write(user(0), assistant(5))
         roots = self.roots()
         seen = cw.watch_snapshot(roots)
-        self.assertFalse(cw.files_changed(roots, seen))
+        self.assertFalse(cw.files_changed(seen))
 
     def test_appended_line_is_noticed(self):
         self.write(user(0), assistant(5))
         roots = self.roots()
         seen = cw.watch_snapshot(roots)
         self.append(user(60) + "\n")
-        self.assertTrue(cw.files_changed(roots, seen))
+        self.assertTrue(cw.files_changed(seen))
 
     def test_line_written_between_the_read_and_the_snapshot_is_not_missed(self):
         self.write(user(0), assistant(5))
         roots = self.roots()
         self.append(user(60) + "\n")  # after the read, before the snapshot
         seen = cw.watch_snapshot(roots)
-        self.assertTrue(cw.files_changed(roots, seen))
+        self.assertTrue(cw.files_changed(seen))
 
     def test_deleted_file_counts_as_a_change(self):
         self.write(user(0), assistant(5))
         roots = self.roots()
         seen = cw.watch_snapshot(roots)
         self.path.unlink()
-        self.assertTrue(cw.files_changed(roots, seen))
+        self.assertTrue(cw.files_changed(seen))
 
     def test_subagent_meta_file_is_watched(self):
         sub = self.dir / "proj" / "parent" / "subagents" / "agent-x.jsonl"
@@ -258,12 +258,12 @@ class WatchChangeTests(TempCase):
         seen = cw.watch_snapshot(roots)
         self.assertIn(meta, seen)
         meta.write_text('{"agentType": "Explore", "finished": true}')
-        self.assertTrue(cw.files_changed(roots, seen))
+        self.assertTrue(cw.files_changed(seen))
 
     def test_rows_without_a_path_are_ignored(self):
         thread = cw.TreeNode(cw.SessionRow("t", "p", "thread", "", None))
         self.assertEqual(cw.watch_snapshot([thread]), {})
-        self.assertFalse(cw.files_changed([thread], {}))
+        self.assertFalse(cw.files_changed({}))
 
 
 class WatchLoopTests(TempCase):

@@ -31,11 +31,18 @@ def assistant(at: datetime, *, one_h: int = 0) -> str:
     return json.dumps({"type": "assistant", "timestamp": stamp(at), "message": {"usage": usage}})
 
 
+def scan_of(lines: list[str]) -> cw._Scan:
+    scan = cw._Scan()
+    for line in lines:
+        cw._ingest(scan, line.encode())
+    return scan
+
+
 class RequestStartTests(unittest.TestCase):
     def test_anchor_is_the_request_start_not_the_reply(self):
         # The reply finished 90 seconds after the request started; the 1h cache counts from the start.
         lines = [user(T0, "question"), assistant(T0 + timedelta(seconds=90), one_h=500)]
-        state = cw.compute_state(cw._parse_records(lines), T0 + timedelta(minutes=10))
+        state = cw._state_from_usage(scan_of(lines).usage_records, T0 + timedelta(minutes=10))
         self.assertEqual(state.anchor, T0.isoformat())
         self.assertEqual(state.remaining_seconds, 3600 - 600)
 
@@ -46,11 +53,11 @@ class RequestStartTests(unittest.TestCase):
             user(T0 + timedelta(minutes=20), "tool result"),
             assistant(T0 + timedelta(minutes=20, seconds=30), one_h=0),
         ]
-        state = cw.compute_state(cw._parse_records(lines), T0 + timedelta(minutes=21))
+        state = cw._state_from_usage(scan_of(lines).usage_records, T0 + timedelta(minutes=21))
         self.assertEqual(state.anchor, (T0 + timedelta(minutes=20)).isoformat())
 
     def test_reply_time_used_when_no_user_record_precedes(self):
-        state = cw.compute_state(cw._parse_records([assistant(T0, one_h=5)]), T0)
+        state = cw._state_from_usage(scan_of([assistant(T0, one_h=5)]).usage_records, T0)
         self.assertEqual(state.anchor, T0.isoformat())
 
 
@@ -89,9 +96,9 @@ class T3GroupingTests(unittest.TestCase):
         self.assertTrue(any(r.row.session_id == "cccc3333" for r in roots))
 
     def test_thread_detection_ignores_plain_sessions(self):
-        self.assertIsNone(cw.t3_thread_of(cw._parse_records([user(T0, "hello")])))
+        self.assertIsNone(scan_of([user(T0, "hello")]).thread)
         self.assertEqual(
-            cw.t3_thread_of(cw._parse_records([user(T0, f'[T3 Code: the agent in T3 thread "{THREAD}" sent')])),
+            scan_of([user(T0, f'[T3 Code: the agent in T3 thread "{THREAD}" sent')]).thread,
             THREAD,
         )
 

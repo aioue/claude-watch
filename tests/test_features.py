@@ -105,7 +105,10 @@ class WarmUpTests(unittest.TestCase):
 class TtlDropTests(unittest.TestCase):
     def compute(self, *buckets: str) -> cw.CacheState:
         records = [write_turn(NOW - timedelta(minutes=10 - n), bucket) for n, bucket in enumerate(buckets)]
-        state = cw.compute_state(records, NOW)
+        scan = cw._Scan()
+        for record in records:
+            cw._ingest(scan, json.dumps(record).encode())
+        state = cw._state_from_usage(scan.usage_records, NOW)
         assert state is not None
         return state
 

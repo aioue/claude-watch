@@ -27,8 +27,15 @@ def assistant(at: datetime, *, one_h: int = 0, five_m: int = 0, read: int = 0) -
     return json.dumps(record)
 
 
+def scan_of(lines: list[str]) -> cw._Scan:
+    scan = cw._Scan()
+    for line in lines:
+        cw._ingest(scan, line.encode())
+    return scan
+
+
 def state_from(lines: list[str], now: datetime):
-    return cw.compute_state(cw._parse_records(lines), now)
+    return cw._state_from_usage(scan_of(lines).usage_records, now)
 
 
 class ComputeStateTests(unittest.TestCase):
@@ -81,13 +88,13 @@ class ComputeStateTests(unittest.TestCase):
 
 
 class RowTests(unittest.TestCase):
-    def test_extract_title_takes_latest(self):
-        records = [
-            {"type": "custom-title", "customTitle": "Old name"},
-            {"type": "custom-title", "customTitle": "New name"},
+    def test_title_takes_latest(self):
+        lines = [
+            json.dumps({"type": "custom-title", "customTitle": "Old name"}),
+            json.dumps({"type": "custom-title", "customTitle": "New name"}),
         ]
-        self.assertEqual(cw.extract_title(records), "New name")
-        self.assertEqual(cw.extract_title([]), "")
+        self.assertEqual(scan_of(lines).title, "New name")
+        self.assertEqual(scan_of([]).title, "")
 
     def test_project_label(self):
         home = Path("/home/me")
@@ -123,9 +130,8 @@ class RowTests(unittest.TestCase):
             return cw.SessionRow(name, "p", "", "/x", state)
 
         rows = [row("cold-old", -7200), row("warm-long", 3000), row("cold-recent", -60), row("warm-short", 120)]
-        self.assertEqual(
-            [r.session_id for r in cw.sort_rows(rows)], ["warm-short", "warm-long", "cold-recent", "cold-old"]
-        )
+        ordered = [r.session_id for r in sorted(rows, key=cw._sort_key)]
+        self.assertEqual(ordered, ["warm-short", "warm-long", "cold-recent", "cold-old"])
 
 
 class FileTests(unittest.TestCase):

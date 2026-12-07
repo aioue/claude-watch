@@ -111,20 +111,6 @@ def parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def _parse_records(lines: Iterable[str]):
-    """Yield decoded JSON records, skipping blank and partly written lines."""
-    for raw in lines:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            record = json.loads(raw)
-        except json.JSONDecodeError:
-            continue  # a partly written last line is normal while a session is live
-        if isinstance(record, dict):
-            yield record
-
-
 def _usage_step(record: dict, request_start: datetime | None) -> tuple[datetime | None, tuple | None]:
     """One record's part of the usage walk: (request_start afterwards, (request_start, usage) if it is a turn).
 
@@ -153,15 +139,6 @@ def _usage_step(record: dict, request_start: datetime | None) -> tuple[datetime 
     except ValueError:
         return request_start, None
     return request_start, (request_start or reply_time, usage)
-
-
-def _iter_usage_records(records: Iterable[dict]):
-    """Yield (request_start, usage) for assistant turns that carry token usage, oldest first."""
-    request_start: datetime | None = None
-    for record in records:
-        request_start, turn = _usage_step(record, request_start)
-        if turn is not None:
-            yield turn
 
 
 def t3_thread_of(records: Iterable[dict]) -> str | None:
@@ -277,11 +254,6 @@ def _ttl_from_usage(usage: dict) -> tuple[int, str] | None:
     return None
 
 
-def compute_state(records: Iterable[dict], now: datetime) -> CacheState | None:
-    """Work out cache warmth from decoded transcript records. None if there are no usage records."""
-    return _state_from_usage(list(_iter_usage_records(records)), now)
-
-
 def _state_from_usage(usage_records: list[tuple[datetime, dict]], now: datetime) -> CacheState | None:
     """The cache state from (request_start, usage) turns, oldest first. None when there are none."""
     if not usage_records:
@@ -313,15 +285,6 @@ def _state_from_usage(usage_records: list[tuple[datetime, dict]], now: datetime)
         recache_tokens=recache,
         previous_ttl_seconds=previous_ttl,
     )
-
-
-def extract_title(records: Iterable[dict]) -> str:
-    """Return the session's most recent custom title, or an empty string."""
-    title = ""
-    for record in records:
-        if record.get("type") == "custom-title" and isinstance(record.get("customTitle"), str):
-            title = record["customTitle"]
-    return title
 
 
 def first_prompt_line(records: Iterable[dict]) -> str:
@@ -538,7 +501,7 @@ def watch_snapshot(roots: list[TreeNode]) -> dict[Path, tuple[int, int] | None]:
     return snapshot
 
 
-def files_changed(roots: list[TreeNode], seen: dict[Path, tuple[int, int] | None]) -> bool:
+def files_changed(seen: dict[Path, tuple[int, int] | None]) -> bool:
     """True when any file on screen differs from `seen`: one stat per file, so cheap enough to run every second.
 
     New files, and rows that are not on screen yet, are not noticed here: the periodic full rescan finds them.
@@ -594,10 +557,6 @@ def _sort_key(row: SessionRow) -> tuple[int, int]:
     if row.state.warm:
         return (0, row.state.remaining_seconds)
     return (1, -row.state.remaining_seconds)
-
-
-def sort_rows(rows: list[SessionRow]) -> list[SessionRow]:
-    return sorted(rows, key=_sort_key)
 
 
 def build_tree(
@@ -1239,10 +1198,6 @@ def render_tree(
     lines += [_paint(truncate(line, width), grey) for line in legend]
     lines += [_paint(truncate("  " + line, width), grey) for line in footer]
     return "\n".join(lines)
-
-
-def _heading(text: str, colour: bool) -> str:
-    return _paint(text, BOLD + BLUE if colour else None)
 
 
 def render_title(colour: bool = False, width: int = 100, now: datetime | None = None) -> str:
@@ -1971,7 +1926,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         homes = args.projects or default_projects()
     if args.statusline:
-        return run_statusline(args, homes)
+        return run_statusline(args)
     if args.tmux and demo is not None:
         print(tmux_line(demo.tree(demo_start), demo.usage_view(demo_start), demo_start), flush=True)
         return 0
@@ -2103,7 +2058,7 @@ def main(argv: list[str] | None = None) -> int:
                 view = collect_usage(now)
                 due = last_read is None or time.monotonic() - last_read >= refresh_every
                 new_fetch = view is not None and view.fetched_at != fetched
-                changed = bool(seen) and files_changed(roots, seen)
+                changed = bool(seen) and files_changed(seen)
                 if (due or new_fetch or ui.reload or changed) and not args.usage_only:
                     if ui.reload:
                         collect_auth(force=True)
@@ -2162,7 +2117,7 @@ def run_tmux(args: argparse.Namespace, homes: list[Path]) -> int:
 STATUSLINE_STDIN_LIMIT = 4_000_000  # bytes; a status-line payload is a few KB, so more is not ours
 
 
-def run_statusline(args: argparse.Namespace, homes: list[Path], stdin=None) -> int:
+def run_statusline(args: argparse.Namespace, stdin=None) -> int:
     """--statusline: save the plan limits from Claude Code's JSON on stdin, print one line. Always exits 0.
 
     Claude Code runs this on every status-line render and shows whatever it prints, so it must be quick and
