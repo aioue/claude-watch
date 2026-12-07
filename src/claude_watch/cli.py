@@ -1515,6 +1515,27 @@ def usage_body(view: plan_usage.UsageView, now: datetime, colour: bool, layout: 
     return body
 
 
+def box_body(
+    view: plan_usage.UsageView,
+    others: list[plan_usage.AccountUsage],
+    now: datetime,
+    colour: bool,
+    layout: Layout,
+    inner: int,
+) -> list[str]:
+    """The Plan usage box rows: the endpoint account's, then one titled group per other account.
+
+    The endpoint account's rows are unchanged. Each other account gets its home's tilde path (as in the
+    Sign-in box) and its Session and Week rows from the status-line capture; accounts without a fresh
+    capture are not listed at all, since the Sign-in box already names every home.
+    """
+    rows = usage_body(view, now, colour, layout, inner)
+    for account in others:
+        rows.append(_paint(truncate(claude_auth.tilde(account.home), inner), YELLOW if colour else None))
+        rows += usage_body(account.view, now, colour, layout, inner)
+    return rows
+
+
 def render_usage(
     view: plan_usage.UsageView,
     now: datetime,
@@ -1522,6 +1543,7 @@ def render_usage(
     colour: bool = False,
     width: int = 100,
     layout: Layout | None = None,
+    others: list[plan_usage.AccountUsage] | None = None,
 ) -> list[str]:
     """The Plan usage box: a bar, percent used and when each window resets, as in the app's usage page.
 
@@ -1529,12 +1551,17 @@ def render_usage(
     caller passes the screen's layout.
     """
     layout = layout or layout_for(width)
-    body = usage_body(view, now, colour, layout, width - 4)
+    body = box_body(view, others or [], now, colour, layout, width - 4)
     return box("Plan usage", _usage_note(view, now, interval), body, width, colour)
 
 
 def _clock(moment: datetime) -> str:
     return moment.astimezone().strftime("%H:%M")
+
+
+def accounts_to_dict(others: list[plan_usage.AccountUsage]) -> list[dict]:
+    """Per-account usage for the accounts other than the endpoint one: the usage dict plus the home path."""
+    return [{"home": str(account.home), **usage_to_dict(account.view)} for account in others]
 
 
 def usage_to_dict(view: plan_usage.UsageView) -> dict:
@@ -1715,6 +1742,7 @@ def compose_frame(
     colour: bool,
     roots: list[TreeNode],
     view: plan_usage.UsageView | None = None,
+    others: list[plan_usage.AccountUsage] | None = None,
     usage_interval: int = plan_usage.DEFAULT_INTERVAL,
     logins: list[claude_auth.Login] | None = None,
     error: str | None = None,
@@ -1730,6 +1758,7 @@ def compose_frame(
     adds the key hints and the selection; `logins` None leaves out the Sign-in box, `view` None the usage box.
     """
     layout = layout_for(width)
+    others = others or []
     parts = [render_title(colour, width, now), ""]  # a blank line under the banner
     if flash is not None:
         parts.append(_paint(truncate(flash.text, width), flash.colour if colour else None))
@@ -1745,11 +1774,11 @@ def compose_frame(
         options = []
         for cells in sorted({layout.bar_cells, min(16, layout.bar_cells), min(12, layout.bar_cells)}, reverse=True):
             trial = replace(layout, bar_cells=cells)
-            natural = max((visible_width(row) for row in usage_body(view, now, colour, trial, width)), default=0)
+            natural = max((visible_width(row) for row in box_body(view, others, now, colour, trial, width)), default=0)
             split = min(max(natural + 4, visible_width(note) + 19), width - MIN_AUTH_BOX)
             options.append((len(render_auth(logins, now, colour, width - split - 4)), -cells, trial, split))
         _, _, layout, left = min(options, key=lambda option: option[:2])
-        usage_rows = usage_body(view, now, colour, layout, left - 4)
+        usage_rows = box_body(view, others, now, colour, layout, left - 4)
         auth_rows = render_auth(logins, now, colour, width - left - 4)
         height_rows = max(len(usage_rows), len(auth_rows))
         usage_rows += [""] * (height_rows - len(usage_rows))
@@ -1759,7 +1788,7 @@ def compose_frame(
         parts += [a + b for a, b in zip(usage_box, auth_box, strict=True)]
     else:
         if view is not None:
-            parts += render_usage(view, now, usage_interval, colour, width, layout)
+            parts += render_usage(view, now, usage_interval, colour, width, layout, others)
         if logins is not None:
             parts += box("Sign-in", "", render_auth(logins, now, colour, auth_inner), width, colour)
     max_lines = None
@@ -1961,6 +1990,14 @@ def main(argv: list[str] | None = None) -> int:
             return demo.usage_view(demo_start)
         return plan_usage.get_usage(now, args.usage_cache, args.usage_interval)
 
+    def collect_others(now: datetime) -> list[plan_usage.AccountUsage]:
+        """Other accounts' usage from their status-line captures: file reads only, never an endpoint request."""
+        if not usage_on:
+            return []
+        if demo is not None:
+            return demo.other_accounts(demo_start)
+        return plan_usage.other_accounts(claude_auth.config_homes(homes), args.usage_cache, now)
+
     def collect_tree(now: datetime, view: plan_usage.UsageView | None) -> tuple[list[TreeNode], str | None]:
         """Read transcripts and calibrate once. Returns the rows and an error message to show instead, if any."""
         nonlocal cal
@@ -1992,9 +2029,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.usage_only:
             if view is None:
                 return "Usage is turned off (--no-usage)."
-            return "\n".join(render_usage(view, now, args.usage_interval, colour, width))
+            return "\n".join(render_usage(view, now, args.usage_interval, colour, width, others=collect_others(now)))
         if args.json:
             payload = {"usage": usage_to_dict(view) if view else None}
+            payload["accounts"] = accounts_to_dict(collect_others(now)) if view else []
             payload["auth"] = auth_to_dict(collect_auth()) if auth_on else None
             payload["calibration"] = calibration_to_dict(cal)
             payload["sessions"] = [node_to_dict(n, cal) for n in roots]
@@ -2005,6 +2043,7 @@ def main(argv: list[str] | None = None) -> int:
             colour=colour,
             roots=roots,
             view=view,
+            others=collect_others(now),
             usage_interval=args.usage_interval,
             logins=collect_auth() if auth_on else None,
             error=error,

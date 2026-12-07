@@ -36,14 +36,27 @@ def usage_view(now: datetime) -> plan_usage.UsageView:
     return plan_usage.UsageView(windows, now)
 
 
+def other_accounts(now: datetime) -> list[plan_usage.AccountUsage]:
+    """The work account's Session and Week, as a status-line capture would give them."""
+    windows = (
+        plan_usage.Window("Session", 12.0, now + timedelta(hours=3, minutes=40)),
+        plan_usage.Window("Week", 22.0, now + timedelta(days=5, hours=2)),
+    )
+    view = plan_usage.UsageView(windows, now - timedelta(minutes=2), source=plan_usage.STATUSLINE_SOURCE)
+    return [plan_usage.AccountUsage(Path.home() / ".claude-work", view)]
+
+
 def logins(now: datetime) -> list[claude_auth.Login]:
-    """One home signed in for 29 more days, one whose sign-in has expired."""
+    """Two homes signed in (~/.claude for 29 more days), one whose sign-in has expired."""
     home = Path.home()
     return [
         claude_auth.Login(
             home / ".claude", True, email="me@example.com", plan="Max 5x", expires_at=now + timedelta(days=29)
         ),
-        claude_auth.Login(home / ".claude-work", False, email="work@example.org", expired=True),
+        claude_auth.Login(
+            home / ".claude-work", True, email="work@example.org", plan="Team", expires_at=now + timedelta(days=12)
+        ),
+        claude_auth.Login(home / ".claude-lab", False, email="lab@example.org", expired=True),
     ]
 
 

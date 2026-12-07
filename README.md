@@ -98,6 +98,7 @@ While the capture is under 10 minutes old and newer than the last endpoint fetch
 - A window whose reset time has passed is ignored, as Claude Code itself drops it.
 - Claude Code shows whatever the command prints and has one status line, so this replaces an existing `statusLine` command. To keep your own, run both from one script: pipe the JSON to each (`tee`).
 - Each Claude account has its own capture, named from the usage cache (`usage.statusline.json` for `~/.claude`, `usage.statusline-<folder>-<hash>.json` for another home set with `CLAUDE_CONFIG_DIR`) and recording which home wrote it. The status line command inherits Claude Code's environment, so it knows the account. The box only uses the capture for the account the endpoint would query (claude-watch's own `CLAUDE_CONFIG_DIR`, else `~/.claude`; `CLAUDE_CONFIG_DIR=~/.claude` counts as unset). Another account's capture is ignored.
+- **Other accounts:** the box also lists every other Claude home that has a fresh capture (same 10-minute rule, windows past their reset dropped), as a group headed by its `~/` path (the same name the Sign-in box uses) with its Session and Week rows. Those numbers only ever come from captures: claude-watch makes no request and no Keychain read for them, so the usage endpoint is still asked for one account. A home with no fresh capture is not listed. `--json` has a top-level `accounts` list (`home`, `fetched_at`, `source`, `windows`); `usage` is still the endpoint account. `--tmux` and `--statusline` output is unchanged.
 
 ## What it shows
 
@@ -107,6 +108,7 @@ The output is a title line (with the local time on the right) and three rounded 
 
 Session and weekly usage, as on the app's usage page: percent used and when each window resets.
 
+- Other Claude accounts with a status-line capture get their own Session and Week rows under their home's name, see [Claude Code status line](#claude-code-status-line-plan-usage-with-no-requests).
 - A Fable row (the weekly limit for that model) sits under the session row when the usage response includes it.
 - Each window has a bar (20 cells, fewer on narrow screens), the percent used, the reset time and a countdown. Bar and percent are red over 90%, orange over 70%, green otherwise.
 - The countdown on weekly rows is red with under 12 hours left and orange with under 2 days.

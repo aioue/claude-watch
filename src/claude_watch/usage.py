@@ -392,6 +392,38 @@ def _prefer_statusline(
     return UsageView(_overlay(base, windows), captured_at, source=STATUSLINE_SOURCE)
 
 
+@dataclass(frozen=True)
+class AccountUsage:
+    """Plan usage for a Claude home other than the endpoint account, from its status-line capture only."""
+
+    home: Path
+    view: UsageView
+
+
+def other_accounts(homes: list[Path], cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> list[AccountUsage]:
+    """Usage for every home except the endpoint account that has a fresh status-line capture, in `homes` order.
+
+    Reads capture files only: no endpoint request, Keychain read or subprocess, whatever the number of homes
+    (the endpoint is asked for one account, see current_account). A home with no capture, a stale one, or
+    only windows past their reset is left out.
+    """
+    now = now or datetime.now(UTC)
+    endpoint = current_account()
+    found = []
+    seen = {endpoint}
+    for home in homes:
+        account = account_key(str(home))
+        if account in seen:
+            continue
+        seen.add(account)
+        capture = _read_statusline(statusline_path(cache, account), now, STATUSLINE_MAX_AGE, account)
+        if capture is not None:
+            captured_at, windows = capture
+            ordered = tuple(windows[label] for _key, label in STATUSLINE_WINDOWS if label in windows)
+            found.append(AccountUsage(home, UsageView(ordered, captured_at, source=STATUSLINE_SOURCE)))
+    return found
+
+
 def backoff_seconds(failures: int, interval: int, retry_after: int | None = None) -> int:
     """Seconds to wait after the `failures`-th 429 in a row: doubled per failure, capped, or Retry-After if larger."""
     doubled = interval * 2 ** min(max(failures - 1, 0), 16)  # the min() only keeps the number small

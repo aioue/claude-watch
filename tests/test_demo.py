@@ -40,24 +40,36 @@ class DemoTests(unittest.TestCase):
 
     def test_one_shot_shows_every_box(self):
         text = self.run_demo("--color", "never")
-        for expected in ("Plan usage", "Sign-in", "Prompt cache", "me@example.com", "work@example.org", "api-server"):
+        for expected in (
+            "Plan usage",
+            "Sign-in",
+            "Prompt cache",
+            "me@example.com",
+            "work@example.org",
+            "lab@example.org",
+            "api-server",
+        ):
             self.assertIn(expected, text)
         self.assertIn("sign-in expired", text)
-        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude auth login", text)
+        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-lab claude auth login", text)
         self.assertIn("[running]", text)
         self.assertIn("COLD", text)
 
     def test_json(self):
         data = json.loads(self.run_demo("--json"))
         self.assertEqual([w["used_percent"] for w in data["usage"]["windows"]], [45.0, 20.0, 60.0])
-        self.assertEqual(len(data["auth"]), 2)
+        self.assertEqual(len(data["auth"]), 3)
+        self.assertEqual([a["home"] for a in data["accounts"]], [str(Path.home() / ".claude-work")])
+        self.assertEqual([w["label"] for w in data["accounts"][0]["windows"]], ["Session", "Week"])
         self.assertTrue(any(s["subagents"] for s in data["sessions"]))
 
     def test_tmux_line(self):
         self.assertIn("45%", self.run_demo("--tmux"))
 
     def test_usage_only(self):
-        self.assertIn("pace", self.run_demo("--usage-only", "--color", "never"))
+        text = self.run_demo("--usage-only", "--color", "never")
+        self.assertIn("pace", text)
+        self.assertIn("~/.claude-work", text)
 
     def test_selected_row_exists(self):
         ids = cli.selectable_ids(demo.tree(demo.usage_view(demo_now()).fetched_at))
