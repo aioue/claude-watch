@@ -32,6 +32,7 @@ claude-watch                  # sessions active in the last 2 hours
 claude-watch --hours 6        # wider window
 claude-watch --watch 30       # live full-screen view; times tick each second, transcripts re-read every 30s
 claude-watch --tmux           # one line for a tmux status bar
+claude-watch --statusline     # Claude Code statusLine command: captures plan limits, no requests
 claude-watch --usage-only     # just the plan usage block
 claude-watch --no-auth        # hide the sign-in block
 claude-watch --no-usage       # hide the plan usage block
@@ -79,6 +80,25 @@ set -g status-interval 15
 
 tmux runs the command every `status-interval` seconds and it reads transcripts each time (about half a second on a busy day), so keep the interval at 10 or more.
 
+### Claude Code status line (plan usage with no requests)
+
+Claude Code passes the plan limits to its `statusLine` command as JSON on stdin (`rate_limits.five_hour` and `rate_limits.seven_day`, each with `used_percentage` 0 to 100 and `resets_at` in epoch seconds). `--statusline` saves them to `~/.cache/claude-watch/statusline.json` (written atomically), prints one line (soonest cache countdown from the session's own transcript, plus Session and Week percent, in ANSI colour) and exits 0 whatever it was given. Set it in `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": { "type": "command", "command": "claude-watch --statusline" }
+}
+```
+
+While the capture is under 10 minutes old and newer than the last endpoint fetch, the Plan usage box uses it and makes no usage request and no Keychain read. The box note then reads `from Claude Code status line`. Caveats:
+
+- `rate_limits` is present only for Pro, Max and Ultra sign-ins, and only after the first API response of a session. Each window can be missing; a missing window keeps coming from the last endpoint data.
+- The status line only runs while Claude Code is active (after a message, `/compact` and so on, or when a window resets), so after about 10 minutes idle the endpoint is asked again.
+- The status line has no per-model weekly window, so the Fable row still comes from the endpoint when it is shown.
+- A window whose reset time has passed is ignored, as Claude Code itself drops it.
+- Claude Code shows whatever the command prints and has one status line, so this replaces an existing `statusLine` command. To keep your own, run both from one script: pipe the JSON to each (`tee`).
+- There is one capture file: if you use several Claude accounts, whichever status line ran last wins, so the box can show another account's limits. The endpoint path has the same one-account limit (it reads the default sign-in).
+
 ## What it shows
 
 The output is a title line (with the local time on the right) and three rounded boxes: Plan usage, Sign-in and Prompt cache. The width is the terminal's (100 when piped, at least 40) and is read on every redraw, so resizing works. Without colour (`--color never`, `NO_COLOR`, or piped) the layout is the same with ASCII borders, `#` and `.` bars and no escape codes. In `--watch` the terminal tab title shows the soonest warm cache.
@@ -91,7 +111,7 @@ Session and weekly usage, as on the app's usage page: percent used and when each
 - Each window has a bar (20 cells, fewer on narrow screens), the percent used, the reset time and a countdown. Bar and percent are red over 90%, orange over 70%, green otherwise.
 - The countdown on weekly rows is red with under 12 hours left and orange with under 2 days.
 - **Pace:** once 15 minutes of the 5-hour Session, or 6 hours of a 7-day window, have passed, the row projects the percent used at reset from the time elapsed (`used × window length / elapsed`) and shows `pace 78%` (green under 90, orange up to 100). If the projection passes 100 it shows a red `hits 100% ~05:40`, the time the current rate reaches 100%. Nothing is shown for a window that is unknown, already at 100%, or too young. On a narrow box the countdown is dropped before the pace.
-- The top-right note shows when the numbers were fetched and when the next refresh is due.
+- The top-right note shows when the numbers were fetched and when the next refresh is due, or `from Claude Code status line` and its time when they came from the [status line capture](#claude-code-status-line-plan-usage-with-no-requests).
 - Usage refreshes every 5 minutes (`--usage-interval`). A rate limit (HTTP 429) or other failure keeps the last numbers on screen with a `WARNING` line and pauses new requests until the back-off time (the `Retry-After` header, or one interval).
 
 ### Sign-in

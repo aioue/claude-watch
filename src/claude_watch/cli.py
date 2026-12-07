@@ -17,6 +17,7 @@ Usage:
     claude-watch --watch 30   # live view: q quit, r re-read, c cold rows,
                               # j/k select, y copy resume
     claude-watch --tmux       # one line for a tmux status bar, from files only
+    claude-watch --statusline # Claude Code statusLine command: saves plan limits, prints one line
     claude-watch --json       # machine-readable tree
     claude-watch --file PATH  # one specific transcript
     claude-watch --projects DIR --projects DIR2  # other Claude homes
@@ -1327,6 +1328,8 @@ def _usage_note(view: plan_usage.UsageView, now: datetime, interval: int) -> str
     """The Plan usage box's right note: when it was fetched and when the next fetch is due."""
     if view.fetched_at is None:
         return "not fetched yet · refreshes on the next poll"
+    if view.source:
+        return f"{view.source} {_clock(view.fetched_at)}"
     due = view.fetched_at + timedelta(seconds=interval)
     upcoming = f"next {_clock(due)}" if due > now else "refresh due now"
     return f"fetched {_clock(view.fetched_at)} · {upcoming}"
@@ -1460,6 +1463,7 @@ def _clock(moment: datetime) -> str:
 def usage_to_dict(view: plan_usage.UsageView) -> dict:
     return {
         "fetched_at": view.fetched_at.isoformat() if view.fetched_at else None,
+        "source": view.source,
         "warning": view.warning,
         "windows": [
             {
@@ -1717,12 +1721,20 @@ def _tmux_text(text: str, colour: str | None = None) -> str:
     return f"#[fg=#{_TMUX_HEX[colour]}]{text}#[default]"
 
 
-def tmux_line(roots: list[TreeNode], view: plan_usage.UsageView | None, now: datetime) -> str:
+def _ansi_text(text: str, colour: str | None = None) -> str:
+    """Text for Claude Code's status line, which takes ANSI colour (no `#` doubling: that is tmux only)."""
+    return _paint(text, colour)
+
+
+def tmux_line(roots: list[TreeNode], view: plan_usage.UsageView | None, now: datetime, *, ansi: bool = False) -> str:
     """One line for a tmux status bar: the soonest warm cache and the Session and Week percent used.
+
+    With `ansi` the same line is made for a Claude Code statusLine command: ANSI colours, no tmux codes.
 
     Built only from transcripts and the cached usage numbers, so it is fast and never prompts. A usage
     window whose reset time has passed is left out: its percent is from the last window.
     """
+    fmt = _ansi_text if ansi else _tmux_text
     warm = [
         row.state
         for root in roots
@@ -1731,15 +1743,15 @@ def tmux_line(roots: list[TreeNode], view: plan_usage.UsageView | None, now: dat
     ]
     if warm:
         soonest = min(warm, key=lambda state: state.remaining_seconds)
-        cache = _tmux_text(format_duration(soonest.remaining_seconds), _colour_for(soonest))
-        pieces = [f"{_tmux_text('cache')} {cache}"]
+        cache = fmt(format_duration(soonest.remaining_seconds), _colour_for(soonest))
+        pieces = [f"{fmt('cache')} {cache}"]
     else:
-        pieces = [f"{_tmux_text('cache')} {_tmux_text('cold', GREY)}"]
+        pieces = [f"{fmt('cache')} {fmt('cold', GREY)}"]
     for window in view.windows if view is not None else ():
         letter = {"Session": "S", "Week": "W"}.get(window.label)
         if letter is None or window.used is None or (window.resets_at is not None and window.resets_at <= now):
             continue
-        pieces.append(f"{_tmux_text(letter)} {_tmux_text(f'{window.used:.0f}%', _usage_colour(window.used))}")
+        pieces.append(f"{fmt(letter)} {fmt(f'{window.used:.0f}%', _usage_colour(window.used))}")
     return " · ".join(pieces)
 
 
@@ -1771,6 +1783,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print one line for a tmux status bar (soonest warm cache, Session and Week %%) and exit; "
         "reads only transcripts and the cached usage file",
+    )
+    parser.add_argument(
+        "--statusline",
+        action="store_true",
+        help="use as Claude Code's statusLine command: read its JSON from stdin, save the plan limits it carries "
+        "beside the usage cache (so the Plan usage box needs no request), and print one status line",
     )
     parser.add_argument(
         "--color",
@@ -1821,6 +1839,8 @@ def main(argv: list[str] | None = None) -> int:
         homes: list[Path] = []
     else:
         homes = args.projects or default_projects()
+    if args.statusline:
+        return run_statusline(args, homes)
     if args.tmux and demo is not None:
         print(tmux_line(demo.tree(demo_start), demo.usage_view(demo_start), demo_start), flush=True)
         return 0
@@ -2000,6 +2020,39 @@ def run_tmux(args: argparse.Namespace, homes: list[Path]) -> int:
     except Exception:  # noqa: BLE001 - a status bar must print a line, not a traceback, whatever went wrong
         roots, view = [], None
     print(tmux_line(roots, view, now), flush=True)
+    return 0
+
+
+STATUSLINE_STDIN_LIMIT = 4_000_000  # bytes; a status-line payload is a few KB, so more is not ours
+
+
+def run_statusline(args: argparse.Namespace, homes: list[Path], stdin=None) -> int:
+    """--statusline: save the plan limits from Claude Code's JSON on stdin, print one line. Always exits 0.
+
+    Claude Code runs this on every status-line render and shows whatever it prints, so it must be quick and
+    must never fail loudly: bad or missing input, an unwritable cache or a transcript that will not parse
+    all just print less. No network, no Keychain, no sign-in check.
+    """
+    now = datetime.now(UTC)
+    payload: object = None
+    try:
+        raw = (stdin or sys.stdin).read(STATUSLINE_STDIN_LIMIT)
+        payload = json.loads(raw)
+    except OSError, ValueError:
+        payload = None
+    with contextlib.suppress(OSError):
+        plan_usage.save_statusline(payload, now, plan_usage.statusline_path(args.usage_cache))
+    # Only this session's own transcript, named in the payload: cheap, unlike scanning every home.
+    roots: list[TreeNode] = []
+    transcript = payload.get("transcript_path") if isinstance(payload, dict) else None
+    try:
+        if isinstance(transcript, str) and Path(transcript).is_file():
+            row = load_row(Path(transcript), now)
+            roots = [TreeNode(row)] if row is not None else []
+        view = plan_usage.read_cached(args.usage_cache, now)
+        print(tmux_line(roots, view, now, ansi=True), flush=True)
+    except Exception:  # noqa: BLE001 - a status line must stay quiet, whatever went wrong
+        pass
     return 0
 
 

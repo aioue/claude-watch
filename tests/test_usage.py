@@ -317,5 +317,186 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn(FAKE_TOKEN, json.dumps(data))
 
 
+class StatuslineTests(unittest.TestCase):
+    """Plan limits captured from Claude Code's status-line JSON (`--statusline`), instead of asking the endpoint."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.cache = self.dir / "usage.json"
+        self.capture = pu.statusline_path(self.cache)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def payload(self, **windows):
+        """Status-line JSON as the docs show it: percent 0-100 and epoch-second resets."""
+        limits = {
+            "five_hour": {"used_percentage": 23.5, "resets_at": (NOW + timedelta(hours=2)).timestamp()},
+            "seven_day": {"used_percentage": 41.2, "resets_at": (NOW + timedelta(days=3)).timestamp()},
+        }
+        limits.update(windows)
+        return {"model": {"display_name": "Opus"}, "rate_limits": {k: v for k, v in limits.items() if v is not None}}
+
+    def test_capture_lands_beside_the_cache(self):
+        self.assertEqual(self.capture, self.dir / "statusline.json")
+
+    def test_save_keeps_the_windows_and_a_timestamp(self):
+        self.assertTrue(pu.save_statusline(self.payload(), NOW, self.capture))
+        saved = json.loads(self.capture.read_text())
+        self.assertEqual(saved["captured_at"], NOW.isoformat())
+        self.assertEqual(saved["rate_limits"]["five_hour"]["used_percentage"], 23.5)
+        self.assertNotIn("model", saved)
+
+    def test_nothing_saved_without_usable_limits(self):
+        for payload in (
+            None,
+            [],
+            {},
+            {"rate_limits": None},
+            {"rate_limits": {}},
+            {"rate_limits": {"five_hour": "x"}},
+            {"rate_limits": {"five_hour": {"used_percentage": 5}}},
+        ):
+            self.assertFalse(pu.save_statusline(payload, NOW, self.capture))
+        self.assertFalse(self.capture.exists())
+
+    def test_one_missing_window_is_fine(self):
+        self.assertTrue(pu.save_statusline(self.payload(seven_day=None), NOW, self.capture))
+        self.assertNotIn("seven_day", json.loads(self.capture.read_text())["rate_limits"])
+
+    def test_fresh_capture_replaces_the_request_entirely(self):
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        fetch = FakeFetch(SAMPLE)
+        view = pu.get_usage(
+            NOW + timedelta(minutes=2), self.cache, 300, read=lambda: self.fail("token read"), fetch=fetch
+        )
+        self.assertEqual(fetch.calls, 0)
+        self.assertEqual([w.used for w in view.windows], [23.5, 41.2])
+        self.assertEqual(view.windows[0].resets_at, NOW + timedelta(hours=2))
+        self.assertEqual(view.source, pu.STATUSLINE_SOURCE)
+        self.assertEqual(view.fetched_at, NOW)
+        self.assertFalse(self.cache.exists())  # the endpoint cache is left alone
+
+    def test_stale_capture_falls_back_to_the_endpoint(self):
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        fetch = FakeFetch(SAMPLE)
+        view = pu.get_usage(
+            NOW + timedelta(seconds=pu.STATUSLINE_MAX_AGE + 1), self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch
+        )
+        self.assertEqual(fetch.calls, 1)
+        self.assertIsNone(view.source)
+
+    def test_endpoint_data_newer_than_the_capture_wins(self):
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        later = NOW + timedelta(minutes=1)
+        self.cache.write_text(json.dumps({"fetched_at": later.isoformat(), "data": SAMPLE}))
+        view = pu.get_usage(later, self.cache, 300, fetch=FakeFetch(SAMPLE))
+        self.assertIsNone(view.source)
+        self.assertEqual(view.windows[0].used, 52.0)
+
+    def test_window_past_its_reset_is_dropped_and_the_endpoint_fills_in(self):
+        gone = {"used_percentage": 99, "resets_at": (NOW - timedelta(minutes=1)).timestamp()}
+        pu.save_statusline(self.payload(five_hour=gone), NOW - timedelta(minutes=3), self.capture)
+        self.cache.write_text(json.dumps({"fetched_at": (NOW - timedelta(hours=1)).isoformat(), "data": SAMPLE}))
+        view = pu.get_usage(NOW, self.cache, 300, fetch=FakeFetch(error=pu.UsageError("must not be called")))
+        self.assertEqual(view.source, pu.STATUSLINE_SOURCE)
+        self.assertEqual(view.windows[0].used, 52.0)  # Session from the old endpoint data
+        self.assertEqual(view.windows[1].used, 41.2)  # Week from the capture
+
+    def test_all_windows_past_their_reset_means_no_capture(self):
+        gone = {"used_percentage": 99, "resets_at": (NOW - timedelta(minutes=1)).timestamp()}
+        pu.save_statusline(self.payload(five_hour=gone, seven_day=gone), NOW - timedelta(minutes=3), self.capture)
+        fetch = FakeFetch(SAMPLE)
+        pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        self.assertEqual(fetch.calls, 1)
+
+    def test_scoped_windows_from_the_endpoint_survive(self):
+        scoped = {
+            **SAMPLE,
+            "limits": [
+                {
+                    "kind": "weekly_scoped",
+                    "scope": {"model": {"display_name": "Fable"}},
+                    "percent": 12,
+                    "resets_at": (NOW + timedelta(days=1)).isoformat(),
+                }
+            ],
+        }
+        self.cache.write_text(json.dumps({"fetched_at": (NOW - timedelta(hours=1)).isoformat(), "data": scoped}))
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        view = pu.get_usage(NOW, self.cache, 300, fetch=FakeFetch(error=pu.UsageError("no")))
+        self.assertEqual([w.label for w in view.windows], ["Session", "Week", "Fable"])
+        self.assertEqual(view.windows[2].used, 12.0)
+        self.assertEqual(view.windows[0].used, 23.5)
+
+    def test_corrupt_capture_is_ignored(self):
+        self.capture.write_text("{not json")
+        fetch = FakeFetch(SAMPLE)
+        pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        self.assertEqual(fetch.calls, 1)
+
+    def test_read_cached_prefers_a_fresh_capture(self):
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        view = pu.read_cached(self.cache, NOW + timedelta(minutes=1))
+        self.assertEqual(view.windows[0].used, 23.5)
+        self.assertIsNone(pu.read_cached(self.cache, NOW + timedelta(hours=1)))
+
+    def test_box_note_names_the_source(self):
+        pu.save_statusline(self.payload(), NOW, self.capture)
+        view = pu.get_usage(NOW, self.cache, 300)
+        self.assertIn("from Claude Code status line", cw._usage_note(view, NOW, 300))
+        self.assertEqual(cw.usage_to_dict(view)["source"], pu.STATUSLINE_SOURCE)
+
+
+class StatuslineCommandTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cache = Path(self._tmp.name) / "usage.json"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_with(self, text):
+        import contextlib
+        import io
+
+        args = mock.Mock(usage_cache=self.cache)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cw.run_statusline(args, [], stdin=io.StringIO(text))
+        return code, out.getvalue()
+
+    def test_saves_and_prints_session_and_week(self):
+        now = datetime.now(UTC)
+        body = {
+            "rate_limits": {
+                "five_hour": {"used_percentage": 23.5, "resets_at": (now + timedelta(hours=2)).timestamp()},
+                "seven_day": {"used_percentage": 41.2, "resets_at": (now + timedelta(days=2)).timestamp()},
+            }
+        }
+        code, out = self.run_with(json.dumps(body))
+        self.assertEqual(code, 0)
+        self.assertTrue(pu.statusline_path(self.cache).exists())
+        plain = cw._ANSI.sub("", out)
+        self.assertIn("S 24%", plain)
+        self.assertIn("W 41%", plain)
+        self.assertNotIn("#[", out)  # ANSI colour, not tmux codes
+
+    def test_bad_input_exits_zero_and_writes_nothing(self):
+        for text in ("", "not json", "[]", "null", '{"rate_limits": 5}'):
+            code, out = self.run_with(text)
+            self.assertEqual(code, 0)
+            self.assertNotIn("Traceback", out)
+        self.assertFalse(pu.statusline_path(self.cache).exists())
+
+    def test_unwritable_cache_is_not_fatal(self):
+        blocker = Path(self._tmp.name) / "file"
+        blocker.write_text("x")
+        self.cache = blocker / "usage.json"  # parent is a file: mkdir fails
+        code, _ = self.run_with(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 1, "resets_at": 9e9}}}))
+        self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

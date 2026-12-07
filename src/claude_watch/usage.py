@@ -7,6 +7,8 @@ or written to disk. Only the usage response is cached.
 
 The endpoint is undocumented and rate limits aggressively, so results are cached and a
 429 response backs off until the Retry-After time (or one interval if the header is missing).
+Claude Code's own status line also reports the same limits (`claude-watch --statusline` saves
+them); a recent capture is used instead of asking the endpoint at all.
 """
 
 from __future__ import annotations
@@ -30,6 +32,15 @@ USER_AGENT = "claude-code/2.1.290"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 DEFAULT_INTERVAL = 300  # seconds between real requests
 DEFAULT_CACHE = Path.home() / ".cache" / "claude-watch" / "usage.json"
+# Plan limits Claude Code hands to the statusLine command (`claude-watch --statusline`), saved beside the cache.
+STATUSLINE_NAME = "statusline.json"
+# A capture older than this is ignored: the status line only runs while Claude Code is busy, so after a quiet
+# spell the numbers are stale and the endpoint is asked again.
+STATUSLINE_MAX_AGE = 600  # seconds
+STATUSLINE_SOURCE = "from Claude Code status line"
+# The status line's `rate_limits` key for each window it carries, and the label the Plan usage box shows.
+# It has no per-model weekly window, so Fable (and any other scoped limit) only ever comes from the endpoint.
+STATUSLINE_WINDOWS = (("five_hour", "Session"), ("seven_day", "Week"))
 # This tool was called cache-watch before it was published; its cache lives here.
 LEGACY_CACHE = Path.home() / ".cache" / "cache-watch" / "usage.json"
 
@@ -54,8 +65,9 @@ class Window:
 @dataclass(frozen=True)
 class UsageView:
     windows: tuple[Window, ...]
-    fetched_at: datetime | None  # when the data was fetched, None if never
+    fetched_at: datetime | None  # when the data was fetched (or captured), None if never
     warning: str | None = None
+    source: str | None = None  # where the numbers came from when not the endpoint, for the box note
 
 
 def _find_string(obj: object, key: str) -> str | None:
@@ -227,6 +239,9 @@ def _load_cache(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+_EMPTY = tuple(Window(label, None, None) for label in ("Session", "Week"))
+
+
 def migrate_legacy_cache(cache: Path = DEFAULT_CACHE, legacy: Path = LEGACY_CACHE) -> None:
     """One-time copy of the old cache-watch usage.json, so an upgrade keeps its numbers and back-off.
 
@@ -253,18 +268,97 @@ def _clock(moment: datetime) -> str:
     return moment.astimezone().strftime("%H:%M")
 
 
-def read_cached(cache: Path = DEFAULT_CACHE) -> UsageView | None:
+def read_cached(cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> UsageView | None:
     """The last saved usage numbers and nothing else: no network, no Keychain, no back-off bookkeeping.
 
     For callers that must be fast and silent (the --tmux status line). None when nothing is cached.
+    A recent status-line capture beats older endpoint numbers here too.
     """
     if cache == DEFAULT_CACHE:
         migrate_legacy_cache(cache, LEGACY_CACHE)
     record = _load_cache(cache)
     saved = record.get("data") if isinstance(record.get("data"), dict) else None
+    base = parse_usage(saved) if saved is not None else _EMPTY
+    view = _prefer_statusline(record, base, now or datetime.now(UTC), cache, STATUSLINE_MAX_AGE)
+    if view is not None:
+        return view
     if saved is None:
         return None
-    return UsageView(parse_usage(saved), _parse_iso(record.get("fetched_at")))
+    return UsageView(base, _parse_iso(record.get("fetched_at")))
+
+
+def statusline_path(cache: Path) -> Path:
+    """Where the status-line capture lives: next to the usage cache, so a test's temp cache gets its own."""
+    return cache.with_name(STATUSLINE_NAME)
+
+
+def save_statusline(payload: object, now: datetime, path: Path) -> bool:
+    """Save the plan limits from one status-line JSON payload. False (nothing written) when it carries none.
+
+    `rate_limits` is absent for API-key users and before the session's first response, and each window
+    can be missing alone. Only well-formed windows (percent 0 or more, reset in epoch seconds) are kept.
+    """
+    limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+    if not isinstance(limits, dict):
+        return False
+    kept = {}
+    for key, _label in STATUSLINE_WINDOWS:
+        block = limits.get(key)
+        if not isinstance(block, dict):
+            continue
+        used, resets = _percent(block.get("used_percentage")), block.get("resets_at")
+        if used is None or isinstance(resets, bool) or not isinstance(resets, (int, float)):
+            continue
+        kept[key] = {"used_percentage": used, "resets_at": resets}
+    if not kept:
+        return False
+    _save_cache(path, {"captured_at": now.isoformat(), "rate_limits": kept})
+    return True
+
+
+def _read_statusline(path: Path, now: datetime, max_age: int) -> tuple[datetime, dict[str, Window]] | None:
+    """(captured_at, {label: Window}) from a recent capture, or None when there is none worth using.
+
+    Windows whose reset time has passed are dropped (Claude Code drops them too): their percent belongs to
+    the previous window. None when the capture is older than max_age, from the future, or has no live window.
+    """
+    record = _load_cache(path)
+    captured = _parse_iso(record.get("captured_at"))
+    limits = record.get("rate_limits")
+    if (
+        captured is None
+        or not isinstance(limits, dict)
+        or not timedelta(0) <= now - captured < timedelta(seconds=max_age)
+    ):
+        return None
+    windows = {}
+    for key, label in STATUSLINE_WINDOWS:
+        block = limits.get(key)
+        if not isinstance(block, dict):
+            continue
+        used, resets = _percent(block.get("used_percentage")), _reset_time(block.get("resets_at"))
+        if used is not None and resets is not None and resets > now:
+            windows[label] = Window(label, used, resets)
+    return (captured, windows) if windows else None
+
+
+def _overlay(base: tuple[Window, ...], captured: dict[str, Window]) -> tuple[Window, ...]:
+    """`base` windows with the captured ones swapped in by label; windows the capture lacks stay as they were."""
+    return tuple(captured.get(window.label, window) for window in base)
+
+
+def _prefer_statusline(
+    record: dict, base: tuple[Window, ...], now: datetime, cache: Path, max_age: int
+) -> UsageView | None:
+    """A view built from the status-line capture when it is newer than the endpoint data, else None."""
+    found = _read_statusline(statusline_path(cache), now, max_age)
+    if found is None:
+        return None
+    captured_at, windows = found
+    fetched_at = _parse_iso(record.get("fetched_at"))
+    if fetched_at is not None and fetched_at >= captured_at:
+        return None
+    return UsageView(_overlay(base, windows), captured_at, source=STATUSLINE_SOURCE)
 
 
 def get_usage(
@@ -274,7 +368,7 @@ def get_usage(
     read: Callable[[], str] = read_token,
     fetch: Callable[[str], dict] = fetch_usage,
 ) -> UsageView:
-    """Usage from the cache when it is fresh, otherwise from the endpoint.
+    """Usage from a recent status-line capture, else the cache when it is fresh, else the endpoint.
 
     Any failure keeps the last good numbers on screen with a WARNING. A 429 or any other
     failure also blocks new requests until the back-off time, so repeated refreshes never
@@ -287,7 +381,13 @@ def get_usage(
     blocked_until = _parse_iso(record.get("blocked_until"))
     saved = record.get("data") if isinstance(record.get("data"), dict) else None
     last_good = parse_usage(saved) if saved is not None else None
-    empty = tuple(Window(label, None, None) for label in ("Session", "Week"))
+    empty = _EMPTY
+
+    # Claude Code's status line already knows the plan limits: when it reported more recently than the last
+    # fetch, use that and skip the endpoint (and the Keychain read) altogether. A back-off does not matter then.
+    view = _prefer_statusline(record, last_good or empty, now, cache, STATUSLINE_MAX_AGE)
+    if view is not None:
+        return view
 
     if fetched_at is not None and now - fetched_at < timedelta(seconds=interval):
         return UsageView(last_good or empty, fetched_at)
