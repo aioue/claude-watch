@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -325,6 +326,15 @@ class StatuslineTests(unittest.TestCase):
         self.dir = Path(self._tmp.name)
         self.cache = self.dir / "usage.json"
         self.capture = pu.statusline_path(self.cache)
+        # A fake home, and no CLAUDE_CONFIG_DIR unless a test sets one: never the real home.
+        self.home = self.dir / "home"
+        (self.home / ".claude").mkdir(parents=True)
+        env = mock.patch.dict("os.environ", {"HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        mock.patch.dict("os.environ").start()
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        self.addCleanup(mock.patch.stopall)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -339,7 +349,8 @@ class StatuslineTests(unittest.TestCase):
         return {"model": {"display_name": "Opus"}, "rate_limits": {k: v for k, v in limits.items() if v is not None}}
 
     def test_capture_lands_beside_the_cache(self):
-        self.assertEqual(self.capture, self.dir / "statusline.json")
+        self.assertEqual(self.capture, self.dir / "usage.statusline.json")
+        self.assertNotEqual(pu.statusline_path(self.dir / "other.json"), self.capture)
 
     def test_save_keeps_the_windows_and_a_timestamp(self):
         self.assertTrue(pu.save_statusline(self.payload(), NOW, self.capture))
@@ -447,6 +458,96 @@ class StatuslineTests(unittest.TestCase):
         view = pu.get_usage(NOW, self.cache, 300)
         self.assertIn("from Claude Code status line", cw._usage_note(view, NOW, 300))
         self.assertEqual(cw.usage_to_dict(view)["source"], pu.STATUSLINE_SOURCE)
+
+
+class StatuslineAccountTests(StatuslineTests):
+    """Each Claude account keeps its own capture; the reader only trusts the account the endpoint would query."""
+
+    def work(self):
+        return str(self.home / ".claude-work")
+
+    def test_default_spellings_are_one_account(self):
+        for value in (None, "", str(self.home / ".claude"), "~/.claude", str(self.home / ".claude") + "/"):
+            self.assertIsNone(pu.account_key(value), value)
+        self.assertEqual(pu.account_key(self.work()), self.work())
+
+    def test_each_account_gets_its_own_file(self):
+        default = pu.statusline_path(self.cache, None)
+        work = pu.statusline_path(self.cache, self.work())
+        self.assertEqual(default, self.dir / "usage.statusline.json")
+        self.assertEqual(work.parent, self.dir)
+        self.assertRegex(work.name, r"^usage\.statusline-claude-work-[0-9a-f]{8}\.json$")
+        self.assertNotEqual(work, pu.statusline_path(self.cache, str(self.home / "x" / ".claude-work")))
+
+    def test_two_accounts_write_separate_captures(self):
+        work = pu.statusline_path(self.cache, self.work())
+        pu.save_statusline(self.payload(), NOW, pu.statusline_path(self.cache, None), None)
+        pu.save_statusline(
+            self.payload(five_hour={"used_percentage": 90, "resets_at": (NOW + timedelta(hours=1)).timestamp()}),
+            NOW,
+            work,
+            self.work(),
+        )
+        self.assertEqual(json.loads(work.read_text())["config_dir"], self.work())
+        self.assertIsNone(json.loads(pu.statusline_path(self.cache, None).read_text())["config_dir"])
+        self.assertEqual(json.loads(work.read_text())["rate_limits"]["five_hour"]["used_percentage"], 90)
+
+    def test_default_reader_ignores_the_work_capture(self):
+        pu.save_statusline(self.payload(), NOW, pu.statusline_path(self.cache, self.work()), self.work())
+        fetch = mock.Mock(return_value=SAMPLE)
+        view = pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        fetch.assert_called_once()
+        self.assertIsNone(view.source)
+        self.assertIsNone(pu.read_cached(self.cache, NOW) and pu.read_cached(self.cache, NOW).source)
+
+    def test_work_reader_uses_only_the_work_capture(self):
+        pu.save_statusline(self.payload(), NOW, pu.statusline_path(self.cache, None), None)
+        fetch = mock.Mock(return_value=SAMPLE)
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": self.work()}):
+            pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+            fetch.assert_called_once()
+            pu.save_statusline(
+                self.payload(), NOW + timedelta(seconds=1), pu.statusline_path(self.cache, self.work()), self.work()
+            )
+            view = pu.read_cached(self.cache, NOW + timedelta(seconds=2))
+        self.assertEqual(view.source, pu.STATUSLINE_SOURCE)
+
+    def test_a_capture_recording_another_account_is_ignored(self):
+        # A file moved or copied between names still names its own account.
+        pu.save_statusline(self.payload(), NOW, self.capture, self.work())
+        fetch = mock.Mock(return_value=SAMPLE)
+        pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        fetch.assert_called_once()
+
+    def test_config_dir_set_to_the_default_home_is_the_default_account(self):
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.home / ".claude")}):
+            self.assertIsNone(pu.current_account())
+            pu.save_statusline(
+                self.payload(), NOW, pu.statusline_path(self.cache, pu.current_account()), pu.current_account()
+            )
+        self.assertTrue(self.capture.exists())
+        view = pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=mock.Mock(side_effect=AssertionError))
+        self.assertEqual(view.source, pu.STATUSLINE_SOURCE)
+
+    def test_run_statusline_files_by_the_inherited_account(self):
+        import contextlib
+        import io
+
+        body = json.dumps(
+            {
+                "rate_limits": {
+                    "five_hour": {
+                        "used_percentage": 5,
+                        "resets_at": (datetime.now(UTC) + timedelta(hours=1)).timestamp(),
+                    }
+                }
+            }
+        )
+        for env in ({}, {"CLAUDE_CONFIG_DIR": self.work()}):
+            with mock.patch.dict("os.environ", env), contextlib.redirect_stdout(io.StringIO()):
+                cw.run_statusline(mock.Mock(usage_cache=self.cache), [], stdin=io.StringIO(body))
+        self.assertTrue(self.capture.exists())
+        self.assertTrue(pu.statusline_path(self.cache, self.work()).exists())
 
 
 class StatuslineCommandTests(unittest.TestCase):

@@ -82,7 +82,7 @@ tmux runs the command every `status-interval` seconds and it reads transcripts e
 
 ### Claude Code status line (plan usage with no requests)
 
-Claude Code passes the plan limits to its `statusLine` command as JSON on stdin (`rate_limits.five_hour` and `rate_limits.seven_day`, each with `used_percentage` 0 to 100 and `resets_at` in epoch seconds). `--statusline` saves them to `~/.cache/claude-watch/statusline.json` (written atomically), prints one line (soonest cache countdown from the session's own transcript, plus Session and Week percent, in ANSI colour) and exits 0 whatever it was given. Set it in `~/.claude/settings.json`:
+Claude Code passes the plan limits to its `statusLine` command as JSON on stdin (`rate_limits.five_hour` and `rate_limits.seven_day`, each with `used_percentage` 0 to 100 and `resets_at` in epoch seconds). `--statusline` saves them to `~/.cache/claude-watch/usage.statusline.json` (written atomically; see the multi-account note below), prints one line (soonest cache countdown from the session's own transcript, plus Session and Week percent, in ANSI colour) and exits 0 whatever it was given. Set it in `~/.claude/settings.json`:
 
 ```json
 {
@@ -97,7 +97,7 @@ While the capture is under 10 minutes old and newer than the last endpoint fetch
 - The status line has no per-model weekly window, so the Fable row still comes from the endpoint when it is shown.
 - A window whose reset time has passed is ignored, as Claude Code itself drops it.
 - Claude Code shows whatever the command prints and has one status line, so this replaces an existing `statusLine` command. To keep your own, run both from one script: pipe the JSON to each (`tee`).
-- There is one capture file: if you use several Claude accounts, whichever status line ran last wins, so the box can show another account's limits. The endpoint path has the same one-account limit (it reads the default sign-in).
+- Each Claude account has its own capture, named from the usage cache (`usage.statusline.json` for `~/.claude`, `usage.statusline-<folder>-<hash>.json` for another home set with `CLAUDE_CONFIG_DIR`) and recording which home wrote it. The status line command inherits Claude Code's environment, so it knows the account. The box only uses the capture for the account the endpoint would query (claude-watch's own `CLAUDE_CONFIG_DIR`, else `~/.claude`; `CLAUDE_CONFIG_DIR=~/.claude` counts as unset). Another account's capture is ignored.
 
 ## What it shows
 
@@ -187,7 +187,7 @@ Sessions started by a T3 Code thread have no Claude parent transcript. They are 
 ## Privacy
 
 - The token stays in memory. It is never printed, logged or stored.
-- The only things written are in `~/.cache/claude-watch/`: `usage.json` (the usage response: percentages and reset times, fetch times and the back-off state) and, with `--statusline`, `statusline.json` (the plan limits Claude Code passed, and when).
+- The only things written are in `~/.cache/claude-watch/`: `usage.json` (the usage response: percentages and reset times, fetch times and the back-off state) and, with `--statusline`, `usage.statusline*.json` (the plan limits Claude Code passed, and when).
 - Transcripts are read and never changed. They can contain pasted secrets, so keep the output local.
 - The only network request is the usage call to `api.anthropic.com`. `--no-usage` skips it, and `--demo` makes none.
 

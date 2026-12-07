@@ -2177,7 +2177,9 @@ def run_statusline(args: argparse.Namespace, homes: list[Path], stdin=None) -> i
     except OSError, ValueError:
         payload = None
     with contextlib.suppress(OSError):
-        plan_usage.save_statusline(payload, now, plan_usage.statusline_path(args.usage_cache))
+        # Claude Code runs this with its own environment, so CLAUDE_CONFIG_DIR names the account that reported.
+        account = plan_usage.current_account()
+        plan_usage.save_statusline(payload, now, plan_usage.statusline_path(args.usage_cache, account), account)
     # Only this session's own transcript, named in the payload: cheap, unlike scanning every home.
     roots: list[TreeNode] = []
     transcript = payload.get("transcript_path") if isinstance(payload, dict) else None

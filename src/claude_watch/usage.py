@@ -15,8 +15,10 @@ them); a recent capture is used instead of asking the endpoint at all.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,8 +42,8 @@ MIN_INTERVAL = DEFAULT_INTERVAL
 # probed every five minutes. A larger Retry-After from the server still wins.
 MAX_BACKOFF = 4 * 3600
 DEFAULT_CACHE = Path.home() / ".cache" / "claude-watch" / "usage.json"
-# Plan limits Claude Code hands to the statusLine command (`claude-watch --statusline`), saved beside the cache.
-STATUSLINE_NAME = "statusline.json"
+# Plan limits Claude Code hands to the statusLine command (`claude-watch --statusline`), saved beside the cache
+# as <cache stem>.statusline.json, or <cache stem>.statusline-<account>.json for a non-default Claude home.
 # A capture older than this is ignored: the status line only runs while Claude Code is busy, so after a quiet
 # spell the numbers are stale and the endpoint is asked again.
 STATUSLINE_MAX_AGE = 600  # seconds
@@ -295,16 +297,50 @@ def read_cached(cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> Usa
     return UsageView(base, _parse_iso(record.get("fetched_at")))
 
 
-def statusline_path(cache: Path) -> Path:
-    """Where the status-line capture lives: next to the usage cache, so a test's temp cache gets its own."""
-    return cache.with_name(STATUSLINE_NAME)
+def account_key(config_dir: str | None) -> str | None:
+    """Which Claude account a CLAUDE_CONFIG_DIR value means: None for the default home, else the literal path.
+
+    Unset, empty and ~/.claude (however spelled, symlinks included) are all the default: the CLI must run
+    without the variable there, and the endpoint fetch reads the default sign-in. Any other value is kept as
+    the literal string (with ~ expanded, not resolved), because the CLI keys its Keychain item on that string.
+    """
+    if not config_dir:
+        return None
+    home = Path(config_dir).expanduser()
+    try:
+        if home.resolve() == (Path.home() / ".claude").resolve():
+            return None
+    except OSError, RuntimeError:
+        pass
+    return str(home)
 
 
-def save_statusline(payload: object, now: datetime, path: Path) -> bool:
+def current_account() -> str | None:
+    """The account this process's environment points at: the one the endpoint fetch would query."""
+    return account_key(os.environ.get("CLAUDE_CONFIG_DIR"))
+
+
+def statusline_path(cache: Path, account: str | None = None) -> Path:
+    """Where one account's status-line capture lives: next to the usage cache and named from its stem.
+
+    Two --usage-cache names in one directory never share a capture, and each account gets its own file
+    (a short readable name plus a hash of the literal path, so ~/.claude-work and ~/x/.claude-work differ).
+    """
+    if account is None:
+        return cache.with_name(f"{cache.stem}.statusline.json")
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(account).name).strip("-")[:24]
+    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
+    return cache.with_name(
+        f"{cache.stem}.statusline-{name}-{digest}.json" if name else f"{cache.stem}.statusline-{digest}.json"
+    )
+
+
+def save_statusline(payload: object, now: datetime, path: Path, account: str | None = None) -> bool:
     """Save the plan limits from one status-line JSON payload. False (nothing written) when it carries none.
 
     `rate_limits` is absent for API-key users and before the session's first response, and each window
-    can be missing alone. Only well-formed windows (percent 0 or more, reset in epoch seconds) are kept.
+    can be missing alone. The record names the account (see account_key) that produced it.
+    Only well-formed windows (percent 0 or more, reset in epoch seconds) are kept.
     """
     limits = payload.get("rate_limits") if isinstance(payload, dict) else None
     if not isinstance(limits, dict):
@@ -320,21 +356,25 @@ def save_statusline(payload: object, now: datetime, path: Path) -> bool:
         kept[key] = {"used_percentage": used, "resets_at": resets}
     if not kept:
         return False
-    _save_cache(path, {"captured_at": now.isoformat(), "rate_limits": kept})
+    _save_cache(path, {"captured_at": now.isoformat(), "config_dir": account, "rate_limits": kept})
     return True
 
 
-def _read_statusline(path: Path, now: datetime, max_age: int) -> tuple[datetime, dict[str, Window]] | None:
+def _read_statusline(
+    path: Path, now: datetime, max_age: int, account: str | None = None
+) -> tuple[datetime, dict[str, Window]] | None:
     """(captured_at, {label: Window}) from a recent capture, or None when there is none worth using.
 
     Windows whose reset time has passed are dropped (Claude Code drops them too): their percent belongs to
-    the previous window. None when the capture is older than max_age, from the future, or has no live window.
+    the previous window. None when the capture is for another account, older than max_age, from the future,
+    or has no live window.
     """
     record = _load_cache(path)
     captured = _parse_iso(record.get("captured_at"))
     limits = record.get("rate_limits")
     if (
-        captured is None
+        record.get("config_dir") != account
+        or captured is None
         or not isinstance(limits, dict)
         or not timedelta(0) <= now - captured < timedelta(seconds=max_age)
     ):
@@ -359,7 +399,8 @@ def _prefer_statusline(
     record: dict, base: tuple[Window, ...], now: datetime, cache: Path, max_age: int
 ) -> UsageView | None:
     """A view built from the status-line capture when it is newer than the endpoint data, else None."""
-    found = _read_statusline(statusline_path(cache), now, max_age)
+    account = current_account()  # the account the endpoint fetch would query
+    found = _read_statusline(statusline_path(cache, account), now, max_age, account)
     if found is None:
         return None
     captured_at, windows = found
