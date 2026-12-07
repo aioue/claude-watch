@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import __version__, estimate, term
+from . import __version__, estimate, tail, term
 from . import alerts as claude_alerts
 from . import auth as claude_auth
 from . import usage as plan_usage
@@ -125,36 +125,43 @@ def _parse_records(lines: Iterable[str]):
             yield record
 
 
-def _iter_usage_records(records: Iterable[dict]):
-    """Yield (request_start, usage) for assistant turns that carry token usage, oldest first.
+def _usage_step(record: dict, request_start: datetime | None) -> tuple[datetime | None, tuple | None]:
+    """One record's part of the usage walk: (request_start afterwards, (request_start, usage) if it is a turn).
 
     The cache lifetime counts from the start of the request that wrote it, not from the
     reply's timestamp, which lands after streaming finishes. The request starts when the
     latest user or tool-result record was written, so that record's time is the anchor.
     """
+    kind = record.get("type")
+    if kind == "user":
+        stamp = record.get("timestamp")
+        if isinstance(stamp, str):
+            with contextlib.suppress(ValueError):
+                request_start = parse_ts(stamp)
+        return request_start, None
+    if kind != "assistant":
+        return request_start, None
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return request_start, None
+    usage = message.get("usage")
+    timestamp = record.get("timestamp")
+    if not isinstance(usage, dict) or not isinstance(timestamp, str):
+        return request_start, None
+    try:
+        reply_time = parse_ts(timestamp)
+    except ValueError:
+        return request_start, None
+    return request_start, (request_start or reply_time, usage)
+
+
+def _iter_usage_records(records: Iterable[dict]):
+    """Yield (request_start, usage) for assistant turns that carry token usage, oldest first."""
     request_start: datetime | None = None
     for record in records:
-        kind = record.get("type")
-        if kind == "user":
-            stamp = record.get("timestamp")
-            if isinstance(stamp, str):
-                with contextlib.suppress(ValueError):
-                    request_start = parse_ts(stamp)
-            continue
-        if kind != "assistant":
-            continue
-        message = record.get("message")
-        if not isinstance(message, dict):
-            continue
-        usage = message.get("usage")
-        timestamp = record.get("timestamp")
-        if not isinstance(usage, dict) or not isinstance(timestamp, str):
-            continue
-        try:
-            reply_time = parse_ts(timestamp)
-        except ValueError:
-            continue
-        yield (request_start or reply_time), usage
+        request_start, turn = _usage_step(record, request_start)
+        if turn is not None:
+            yield turn
 
 
 def t3_thread_of(records: Iterable[dict]) -> str | None:
@@ -175,15 +182,6 @@ def t3_thread_of(records: Iterable[dict]) -> str | None:
 
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
-def _t3_mentions(records: Iterable[dict]) -> tuple[str, ...]:
-    """Thread ids named in records T3 Code wrote into this transcript (entrypoint t3-code)."""
-    found: set[str] = set()
-    for record in records:
-        if record.get("entrypoint") == "t3-code":
-            found.update(_UUID.findall(json.dumps(record)))
-    return tuple(sorted(found))
 
 
 def t3_thread_titles(db: Path, thread_ids: Iterable[str]) -> dict[str, str]:
@@ -281,7 +279,11 @@ def _ttl_from_usage(usage: dict) -> tuple[int, str] | None:
 
 def compute_state(records: Iterable[dict], now: datetime) -> CacheState | None:
     """Work out cache warmth from decoded transcript records. None if there are no usage records."""
-    usage_records = list(_iter_usage_records(records))
+    return _state_from_usage(list(_iter_usage_records(records)), now)
+
+
+def _state_from_usage(usage_records: list[tuple[datetime, dict]], now: datetime) -> CacheState | None:
+    """The cache state from (request_start, usage) turns, oldest first. None when there are none."""
     if not usage_records:
         return None
 
@@ -427,14 +429,130 @@ def read_meta(subagent: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+@dataclass
+class _Scan:
+    """What one transcript has been reduced to so far, kept between refreshes so only new lines are parsed.
+
+    Holds the facts load_row needs, not the records: one (request_start, usage) pair per assistant turn,
+    plus the latest model, cwd and title and the first prompt. `marker` says where the last read stopped.
+    A line still being written is parsed on a throwaway copy, never stored (see _read_scan).
+    """
+
+    marker: tail.Marker | None = None
+    usage_records: list[tuple[datetime, dict]] = field(default_factory=list)
+    request_start: datetime | None = None
+    model: str = ""
+    cwd: str = ""
+    title: str = ""
+    thread: str | None = None  # the T3 thread that started the session, from its first user message
+    first_line: str = ""  # first line of the first non-meta user message
+    mentions: set[str] = field(default_factory=set)  # T3 thread ids named in T3-written records
+    seen_user: bool = False
+    seen_prompt: bool = False
+    seen: int = 0  # the build_tree pass that last used this scan
+
+
+_SCANS: dict[str, _Scan] = {}
+_scan_pass = 0
+
+
+def _ingest(scan: _Scan, line: bytes) -> None:
+    """Fold one transcript line into `scan`. Blank and partly written lines are skipped."""
+    text = line.decode("utf-8", errors="replace").strip()
+    if not text:
+        return
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
+        return  # a partly written line is normal while a session is live
+    if not isinstance(record, dict):
+        return
+    scan.request_start, turn = _usage_step(record, scan.request_start)
+    if turn is not None:
+        scan.usage_records.append(turn)
+    model, cwd = transcript_facts([record])
+    scan.model, scan.cwd = model or scan.model, cwd or scan.cwd
+    if record.get("entrypoint") == "t3-code":
+        scan.mentions.update(_UUID.findall(json.dumps(record)))
+    kind = record.get("type")
+    if kind == "custom-title" and isinstance(record.get("customTitle"), str):
+        scan.title = record["customTitle"]
+    elif kind == "user":
+        if not scan.seen_user:
+            scan.thread, scan.seen_user = t3_thread_of([record]), True
+        if not scan.seen_prompt and not record.get("isMeta"):
+            scan.first_line, scan.seen_prompt = first_prompt_line([record]), True
+
+
+def _read_scan(path: Path) -> _Scan:
+    """The transcript's facts, parsing only what was appended since the last call.
+
+    A file that was replaced, cut short or rewritten is read again from the start. A last line with no
+    newline yet is parsed on each call but not remembered, so it is counted once, when it is finished.
+    Raises OSError like opening the file would.
+    """
+    scan = _SCANS.setdefault(str(path), _Scan())
+    scan.seen = _scan_pass
+    marker, lines, restarted = tail.advance(path, scan.marker)
+    if restarted:
+        scan = _SCANS[str(path)] = _Scan(seen=_scan_pass)
+    for line in lines:
+        _ingest(scan, line)
+    scan.marker = marker
+    if not marker.tail.strip():
+        return scan
+    probe = replace(scan, usage_records=list(scan.usage_records), mentions=set(scan.mentions))
+    _ingest(probe, marker.tail)
+    return probe
+
+
+def _watched_files(roots: list[TreeNode]) -> list[Path]:
+    """Every transcript on screen, plus the meta file of each subagent (it says when the subagent finished)."""
+    files = []
+    for node in roots:
+        for row in (node.row, *(child.row for child in node.children)):
+            if not row.path:
+                continue
+            files.append(Path(row.path))
+            if row.agent_type and Path(row.path).parent.name == "subagents":
+                files.append(Path(row.path).with_name(Path(row.path).stem + ".meta.json"))
+    return files
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def watch_snapshot(roots: list[TreeNode]) -> dict[Path, tuple[int, int] | None]:
+    """What the last read saw of each file on screen: a transcript's size and mtime as it was read (so a line
+    appended between the read and now still counts as a change), a meta file's as it is now."""
+    snapshot = {}
+    for path in _watched_files(roots):
+        scan = _SCANS.get(str(path))
+        marker = scan.marker if scan is not None else None
+        snapshot[path] = (marker.size, marker.mtime_ns) if marker is not None else _file_stamp(path)
+    return snapshot
+
+
+def files_changed(roots: list[TreeNode], seen: dict[Path, tuple[int, int] | None]) -> bool:
+    """True when any file on screen differs from `seen`: one stat per file, so cheap enough to run every second.
+
+    New files, and rows that are not on screen yet, are not noticed here: the periodic full rescan finds them.
+    """
+    return any(_file_stamp(path) != stamp for path, stamp in seen.items())
+
+
 def load_row(path: Path, now: datetime) -> SessionRow | None:
     """Build a row for a top-level session or a subagent. None if it has no usage records yet."""
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        records = list(_parse_records(handle))
-    state = compute_state(records, now)
+    scan = _read_scan(path)
+    state = _state_from_usage(scan.usage_records, now)
     if state is None:
         return None
-    model, cwd = transcript_facts(records)
+    model, cwd = scan.model, scan.cwd
 
     if path.parent.name == "subagents":
         meta = read_meta(path)
@@ -454,18 +572,16 @@ def load_row(path: Path, now: datetime) -> SessionRow | None:
             cwd=cwd,
         )
 
-    thread = t3_thread_of(records)
-    first_line = first_prompt_line(records)
     return SessionRow(
         session_id=path.stem,
         project=project_label(path.parent.name),
-        title=expand_title(extract_title(records), first_line),
-        first_prompt=first_line,
+        title=expand_title(scan.title, scan.first_line),
+        first_prompt=scan.first_line,
         path=str(path),
         state=state,
-        parent_id=f"t3:{thread}" if thread else None,
-        agent_type="T3 agent" if thread else "",
-        t3_threads=_t3_mentions(records),
+        parent_id=f"t3:{scan.thread}" if scan.thread else None,
+        agent_type="T3 agent" if scan.thread else "",
+        t3_threads=tuple(sorted(scan.mentions)),
         model=model,
         cwd=cwd,
     )
@@ -499,6 +615,8 @@ def build_tree(
     if isinstance(homes, Path):
         homes = [homes]
     homes = list(homes)
+    global _scan_pass
+    _scan_pass += 1
 
     # Newest copy wins: sort all candidates by mtime, then keep the first seen per key.
     top_candidates: list[Path] = []
@@ -591,6 +709,10 @@ def build_tree(
         threads[marker] = group
         for key in keys:
             group.children.append(nodes.pop(key))
+
+    # Forget transcripts that fell out of the window (or were deleted), so the cache cannot grow without bound.
+    for stale in [key for key, scan in _SCANS.items() if scan.seen < _scan_pass]:
+        del _SCANS[stale]
 
     roots = _prune_stale(list(nodes.values()) + orphans + list(threads.values()))
     roots = _expand_from_t3(roots, t3_db or DEFAULT_T3_DB)
@@ -1776,7 +1898,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hours", type=float, default=2.0, help="include sessions modified in the last N hours (default 2)"
     )
-    parser.add_argument("--watch", type=int, metavar="SECONDS", help="re-read transcripts every N seconds")
+    parser.add_argument(
+        "--watch",
+        type=int,
+        metavar="SECONDS",
+        help="live view; rescan for new sessions every N seconds (at least 5); changed transcripts show at once",
+    )
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
     parser.add_argument(
         "--tmux",
@@ -1959,11 +2086,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     # Terminal: redraw the whole frame every second, and at once on a key or a resize, so the countdowns tick.
-    # Transcripts are only re-read every refresh_every seconds, when usage is fetched again, or on `r`.
+    # Transcripts on screen are stat-ed every second and re-read as soon as one changes (only the new lines are
+    # parsed, see _read_records). A full rescan, which also finds new sessions, still runs every refresh_every
+    # seconds, when usage is fetched again, or on `r`.
     roots: list[TreeNode] = []
     error: str | None = None
     last_read: float | None = None
     fetched = None
+    seen: dict[Path, tuple[int, int] | None] = {}
     ui = ViewState(selected=demo.SELECTED if demo is not None else None)
     flash: tuple[Flash, float] | None = None  # the message and the monotonic time it expires
     try:
@@ -1973,10 +2103,12 @@ def main(argv: list[str] | None = None) -> int:
                 view = collect_usage(now)
                 due = last_read is None or time.monotonic() - last_read >= refresh_every
                 new_fetch = view is not None and view.fetched_at != fetched
-                if (due or new_fetch or ui.reload) and not args.usage_only:
+                changed = bool(seen) and files_changed(roots, seen)
+                if (due or new_fetch or ui.reload or changed) and not args.usage_only:
                     if ui.reload:
                         collect_auth(force=True)
                     roots, error = collect_tree(now, view)
+                    seen = watch_snapshot(roots)
                     last_read = time.monotonic()
                 if view is not None:
                     fetched = view.fetched_at

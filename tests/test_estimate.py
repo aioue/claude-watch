@@ -125,15 +125,37 @@ class Calibrate(Base):
     def test_cache_reused_when_unchanged(self) -> None:
         path = self.write("a.jsonl", [line(NOW - timedelta(hours=1), self.BIG)])
         calls = []
-        real = est._parse_file
-        est._parse_file = lambda p: (calls.append(p), real(p))[1]
-        self.addCleanup(setattr, est, "_parse_file", real)
+        real = est._add_line
+        est._add_line = lambda p, by_key, text: (calls.append(text), real(p, by_key, text))[1]
+        self.addCleanup(setattr, est, "_add_line", real)
         est.calibrate([self.home], 10, RESETS, NOW)
         est.calibrate([self.home], 10, RESETS, NOW)
         self.assertEqual(len(calls), 1)
-        path.write_text(path.read_text() + line(NOW - timedelta(minutes=30), self.BIG, "m2") + "\n")
+        with path.open("a") as handle:
+            handle.write(line(NOW - timedelta(minutes=30), self.BIG, "m2") + "\n")
         self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 2)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 2)  # only the appended line was parsed
+
+    def test_unfinished_last_line_counts_once_and_is_not_duplicated(self) -> None:
+        path = self.write("a.jsonl", [line(NOW - timedelta(hours=1), self.BIG)])
+        second = line(NOW - timedelta(minutes=30), self.BIG, "m2")
+        with path.open("a") as handle:
+            handle.write(second[:30])  # cut mid-record
+        self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 1)
+        with path.open("a") as handle:
+            handle.write(second[30:])  # complete JSON, still no newline
+        self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 2)
+        with path.open("a") as handle:
+            handle.write("\n")
+        self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 2)
+
+    def test_rewritten_file_is_read_again(self) -> None:
+        path = self.write(
+            "a.jsonl", [line(NOW - timedelta(hours=1), self.BIG), line(NOW - timedelta(minutes=50), self.BIG, "m2")]
+        )
+        self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 2)
+        path.write_text(line(NOW - timedelta(hours=2), self.BIG, "m3") + "\n")  # shorter: truncated and replaced
+        self.assertEqual(est.calibrate([self.home], 10, RESETS, NOW).turns, 1)
 
 
 class Recache(unittest.TestCase):

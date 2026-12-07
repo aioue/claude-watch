@@ -30,7 +30,7 @@ pipx install git+https://github.com/aioue/claude-watch@v0.1.0
 ```bash
 claude-watch                  # sessions active in the last 2 hours
 claude-watch --hours 6        # wider window
-claude-watch --watch 30       # live full-screen view; times tick each second, transcripts re-read every 30s
+claude-watch --watch 30       # live full-screen view; times tick each second, a changed transcript shows within a second, full rescan every 30s
 claude-watch --tmux           # one line for a tmux status bar
 claude-watch --statusline     # Claude Code statusLine command: captures plan limits, no requests
 claude-watch --usage-only     # just the plan usage block
@@ -46,7 +46,7 @@ claude-watch --demo           # made-up data; reads no files, makes no network o
 
 ### Watch mode
 
-`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). It redraws every second and at once on a key press or a resize. It re-reads transcripts every `SECONDS` (at least 5). Piped, `--watch` prints plain frames and still sends alerts.
+`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). It redraws every second and at once on a key press or a resize. Every second it also stats the transcripts on screen (and each subagent's meta file) and re-reads at once when one changed, so a new turn shows within about a second. A transcript is read incrementally: only the lines added since the last read are parsed (the same holds for the cost calibration), and a file that was replaced or cut short is read again from the start, so a refresh costs milliseconds even for a session of tens of MB. `SECONDS` (at least 5) is the longest gap between full rescans, which also find new sessions and subagents and refresh the T3 titles. No `inotify` or `kqueue`: polling `stat` is cheap and works the same everywhere. Piped, `--watch` prints plain frames and still sends alerts.
 
 | Key | Does |
 | --- | --- |
@@ -187,7 +187,7 @@ Sessions started by a T3 Code thread have no Claude parent transcript. They are 
 ## Privacy
 
 - The token stays in memory. It is never printed, logged or stored.
-- The only thing written is `~/.cache/claude-watch/usage.json`: the usage response (percentages and reset times) and fetch times.
+- The only things written are in `~/.cache/claude-watch/`: `usage.json` (the usage response: percentages and reset times, fetch times and the back-off state) and, with `--statusline`, `statusline.json` (the plan limits Claude Code passed, and when).
 - Transcripts are read and never changed. They can contain pasted secrets, so keep the output local.
 - The only network request is the usage call to `api.anthropic.com`. `--no-usage` skips it, and `--demo` makes none.
 

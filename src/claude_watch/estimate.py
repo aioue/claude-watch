@@ -14,9 +14,11 @@ factor per model, but the shape (re-cache a big cold session costs more) still h
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from . import tail
 
 SESSION_WINDOW = timedelta(hours=5)
 # Below this the used percent is too coarse (rounding to whole percents) to divide by.
@@ -52,8 +54,18 @@ W_WRITE_5M = 1.25
 W_WRITE_1H = 2.0
 W_READ = 0.05
 
-# Per-file parse cache: real path -> (mtime_ns, size, turns). Unchanged files are not re-read.
-_FILE_CACHE: dict[Path, tuple[int, int, list[_Turn]]] = {}
+
+@dataclass
+class _FileState:
+    """One transcript's turns so far, and where the last read stopped, so a grown file parses only its new lines."""
+
+    marker: tail.Marker | None = None
+    by_key: dict[str, _Turn] = field(default_factory=dict)
+    turns: list[_Turn] = field(default_factory=list)  # by_key's values, plus an unfinished last line if it parses
+
+
+# Per-file parse cache: real path -> state. Unchanged files are not re-read; grown files read the new lines only.
+_FILE_CACHE: dict[Path, _FileState] = {}
 
 
 @dataclass(frozen=True)
@@ -108,39 +120,49 @@ def _parse_time(value: object) -> datetime | None:
     return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
-def _parse_file(path: Path) -> list[_Turn]:
-    """Assistant turns in one transcript, streamed duplicates collapsed to the last record."""
-    by_key: dict[str, _Turn] = {}
+def _add_line(path: Path, by_key: dict[str, _Turn], line: str) -> None:
+    """Parse one transcript line into `by_key`: an assistant turn with usage replaces an earlier copy of itself."""
+    if '"assistant"' not in line:  # cheap pre-filter before json.loads
+        return
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if '"assistant"' not in line:  # cheap pre-filter before json.loads
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                message = record.get("message") if isinstance(record, dict) else None
-                if record.get("type") != "assistant" or not isinstance(message, dict):
-                    continue
-                usage = message.get("usage")
-                at = _parse_time(record.get("timestamp"))
-                if not isinstance(usage, dict) or at is None:
-                    continue
-                model = message.get("model")
-                if model == "<synthetic>":
-                    continue
-                msg_id = message.get("id")
-                key = (
-                    f"{msg_id}|{record.get('requestId') or ''}"
-                    if msg_id
-                    else f"{path}|{record.get('uuid') or len(by_key)}"
-                )
-                unknown = model if (isinstance(model, str) and model not in PRICES) else None
-                by_key[key] = _Turn(key, at, turn_cost(usage, model if isinstance(model, str) else None), unknown)
-    except OSError:
-        return []
-    return list(by_key.values())
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    message = record.get("message") if isinstance(record, dict) else None
+    if record.get("type") != "assistant" or not isinstance(message, dict):
+        return
+    usage = message.get("usage")
+    at = _parse_time(record.get("timestamp"))
+    if not isinstance(usage, dict) or at is None:
+        return
+    model = message.get("model")
+    if model == "<synthetic>":
+        return
+    msg_id = message.get("id")
+    key = f"{msg_id}|{record.get('requestId') or ''}" if msg_id else f"{path}|{record.get('uuid') or len(by_key)}"
+    unknown = model if (isinstance(model, str) and model not in PRICES) else None
+    by_key[key] = _Turn(key, at, turn_cost(usage, model if isinstance(model, str) else None), unknown)
+
+
+def _parse_file(path: Path, state: _FileState) -> None:
+    """Bring `state` up to date: assistant turns in one transcript, streamed duplicates collapsed to the last record.
+
+    Only lines added since the last call are parsed. A replaced, cut-short or rewritten file starts over.
+    A last line with no newline yet is counted in `turns` but not remembered, so it is read again once finished.
+    """
+    marker, lines, restarted = tail.advance(path, state.marker)
+    if restarted:
+        state.by_key = {}
+    for raw in lines:
+        _add_line(path, state.by_key, raw.decode("utf-8", errors="replace"))
+    state.marker = marker
+    unfinished = marker.tail.strip()
+    if unfinished:
+        pending = dict(state.by_key)
+        _add_line(path, pending, unfinished.decode("utf-8", errors="replace"))
+        state.turns = list(pending.values())
+    else:
+        state.turns = list(state.by_key.values())
 
 
 def _transcripts(homes: list[Path], since: datetime) -> list[Path]:
@@ -164,16 +186,13 @@ def _transcripts(homes: list[Path], since: datetime) -> list[Path]:
 
 
 def _turns_for(path: Path) -> list[_Turn]:
+    state = _FILE_CACHE.setdefault(path, _FileState())
     try:
-        stat = path.stat()
+        _parse_file(path, state)
     except OSError:
+        _FILE_CACHE.pop(path, None)
         return []
-    cached = _FILE_CACHE.get(path)
-    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-        return cached[2]
-    turns = _parse_file(path)
-    _FILE_CACHE[path] = (stat.st_mtime_ns, stat.st_size, turns)
-    return turns
+    return state.turns
 
 
 def calibrate(
