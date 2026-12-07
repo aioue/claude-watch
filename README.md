@@ -185,6 +185,8 @@ scripts/screenshot.sh     # renders the --demo view to docs/screenshot.html (nee
 
 `docs/screenshot.png` is a browser screenshot of `docs/screenshot.html`. Only ever publish the `--demo` view: a real one shows your emails, homes and session titles.
 
+Releases are described in [RELEASING.md](RELEASING.md).
+
 The layout code is in `src/claude_watch/cli.py`; the colours are defined beside `RED` there. The fake data for `--demo` is in `src/claude_watch/demo.py`.
 
 ## License
