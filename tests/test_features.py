@@ -481,3 +481,11 @@ class LegendTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeadingTitleTests(unittest.TestCase):
+    def test_markdown_heading_marker_is_dropped_from_titles(self):
+        self.assertEqual(cw._strip_heading("# Feasibility check: x"), "Feasibility check: x")
+        self.assertEqual(cw._strip_heading("### Plan"), "Plan")
+        self.assertEqual(cw._strip_heading("#hashtag stays"), "#hashtag stays")
+        self.assertEqual(cw._strip_heading("Fix #12"), "Fix #12")

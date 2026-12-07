@@ -837,6 +837,12 @@ def pad(text: str, width: int, right: bool = False) -> str:
     return fill + text if right else text + fill
 
 
+def _strip_heading(text: str) -> str:
+    """Drop a leading Markdown heading marker ("# ", "## "): a prompt that opens with a heading becomes
+    the session's title (in T3 Code too), and the marker is noise in a one-line table cell."""
+    return re.sub(r"^#{1,6}\s+", "", text)
+
+
 def _clean(text: str) -> str:
     """Replace control characters (newlines, escapes) in transcript text, so it cannot break the layout."""
     return "".join(" " if unicodedata.category(char) == "Cc" else char for char in text)
@@ -1022,7 +1028,7 @@ def _line(
         # Warm rows show what going cold would cost, so grey; cold rows show what is owed, so normal.
         out += [_paint(warmup, GREY if colour and state is not None and state.warm else None), "  "]
     title = _subagent_title(row) if row.parent_id and not row.parent_id.startswith("t3:") else row.title
-    title = _clean(title)
+    title = _clean(_strip_heading(title))
     grey = GREY if colour else None
     if layout.project_column:
         out.append(pad(_paint(glyph, grey) if glyph else _clean(row.project), COL_PROJECT))
