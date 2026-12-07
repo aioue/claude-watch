@@ -55,7 +55,7 @@ class AccountTests(unittest.TestCase):
     def capture(
         self, home: Path, session: float = 30, week: float = 50, at: datetime = NOW, base: datetime = NOW
     ) -> None:
-        account = pu.account_key(str(home))
+        account = pu.home_account(home)
         pu.save_statusline(payload(session, week, base), at, pu.statusline_path(self.cache, account), account)
 
     def others(self, homes=None, now=NOW):

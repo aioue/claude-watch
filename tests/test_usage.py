@@ -429,10 +429,19 @@ class StatuslineAccountTests(StatuslineTests):
     def work(self):
         return str(self.home / ".claude-work")
 
-    def test_default_spellings_are_one_account(self):
-        for value in (None, "", str(self.home / ".claude"), "~/.claude", str(self.home / ".claude") + "/"):
+    def test_only_an_unset_variable_is_the_default(self):
+        for value in (None, ""):
             self.assertIsNone(pu.account_key(value), value)
         self.assertEqual(pu.account_key(self.work()), self.work())
+        # Any set value is its own sign-in to the CLI, even ~/.claude or a symlink to it.
+        self.assertEqual(pu.account_key(str(self.home / ".claude")), str(self.home / ".claude"))
+        link = self.home / ".claude-link"
+        link.symlink_to(self.home / ".claude", target_is_directory=True)
+        self.assertEqual(pu.account_key(str(link)), str(link))
+
+    def test_the_default_home_maps_to_the_default_account(self):
+        self.assertIsNone(pu.home_account(self.home / ".claude"))
+        self.assertEqual(pu.home_account(Path(self.work())), self.work())
 
     def test_each_account_gets_its_own_file(self):
         default = pu.statusline_path(self.cache, None)
@@ -482,15 +491,13 @@ class StatuslineAccountTests(StatuslineTests):
         pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
         fetch.assert_called_once()
 
-    def test_config_dir_set_to_the_default_home_is_the_default_account(self):
+    def test_config_dir_set_to_the_default_home_is_its_own_account(self):
+        # The CLI treats CLAUDE_CONFIG_DIR=~/.claude as a separate sign-in, so its capture is not the default's.
         with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.home / ".claude")}):
-            self.assertIsNone(pu.current_account())
-            pu.save_statusline(
-                self.payload(), NOW, pu.statusline_path(self.cache, pu.current_account()), pu.current_account()
-            )
-        self.assertTrue(self.capture.exists())
-        view = pu.get_usage(NOW, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=mock.Mock(side_effect=AssertionError))
-        self.assertEqual(view.source, pu.STATUSLINE_SOURCE)
+            account = pu.current_account()
+            self.assertEqual(account, str(self.home / ".claude"))
+            pu.save_statusline(self.payload(), NOW, pu.statusline_path(self.cache, account), account)
+        self.assertFalse(self.capture.exists())
 
     def test_run_statusline_files_by_the_inherited_account(self):
         import contextlib

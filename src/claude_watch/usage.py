@@ -281,21 +281,20 @@ def read_cached(cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> Usa
 
 
 def account_key(config_dir: str | None) -> str | None:
-    """Which Claude account a CLAUDE_CONFIG_DIR value means: None for the default home, else the literal path.
+    """Which Claude sign-in a CLAUDE_CONFIG_DIR value means: None for the default, else the literal path.
 
-    Unset, empty and ~/.claude (however spelled, symlinks included) are all the default: the CLI must run
-    without the variable there, and the endpoint fetch reads the default sign-in. Any other value is kept as
-    the literal string (with ~ expanded, not resolved), because the CLI keys its Keychain item on that string.
+    Only an unset or empty variable is the default. The CLI keys its Keychain item on the literal string, so
+    any set value is its own sign-in, even ~/.claude or a symlink to it: `CLAUDE_CONFIG_DIR=~/.claude-aioue`
+    asks to log in although ~/.claude points there. So ~ is expanded but the path is never resolved.
     """
     if not config_dir:
         return None
-    home = Path(config_dir).expanduser()
-    try:
-        if home.resolve() == (Path.home() / ".claude").resolve():
-            return None
-    except OSError, RuntimeError:
-        pass
-    return str(home)
+    return str(Path(config_dir).expanduser())
+
+
+def home_account(home: Path) -> str | None:
+    """The account sessions in a discovered home write under: ~/.claude runs with the variable unset."""
+    return None if home.expanduser() == Path.home() / ".claude" else account_key(str(home))
 
 
 def current_account() -> str | None:
@@ -413,7 +412,7 @@ def other_accounts(homes: list[Path], cache: Path = DEFAULT_CACHE, now: datetime
     found = []
     seen = {endpoint}
     for home in homes:
-        account = account_key(str(home))
+        account = home_account(home)
         if account in seen:
             continue
         seen.add(account)
