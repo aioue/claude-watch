@@ -97,7 +97,7 @@ else
 fi
 
 # --- GitHub release -----------------------------------------------------------------------------
-run timeout 120 gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+run timeout 120 gh release create "$TAG" --title "claude-watch $VERSION" --generate-notes --verify-tag
 
 # --- Homebrew tap -------------------------------------------------------------------------------
 URL="https://github.com/aioue/claude-watch/archive/refs/tags/$TAG.tar.gz"
