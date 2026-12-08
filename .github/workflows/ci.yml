@@ -20,7 +20,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ["3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # v6 is the floating major tag of setup-uv; uv itself is what installs Python below.
       - uses: astral-sh/setup-uv@v6
       - run: uv python install ${{ matrix.python }}
@@ -30,7 +30,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - run: uvx ruff check src tests
       - run: uvx ruff format --check src tests
