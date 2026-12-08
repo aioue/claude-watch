@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # v6 is the floating major tag of setup-uv; uv itself is what installs Python below.
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - run: uv python install ${{ matrix.python }}
       # --no-project: the package has no dependencies, so run tests without creating a venv from pyproject.
       - run: PYTHONPATH=src uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -t .
@@ -31,6 +31,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - run: uvx ruff check src tests
       - run: uvx ruff format --check src tests
