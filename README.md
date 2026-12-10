@@ -205,6 +205,8 @@ uvx ruff check src tests && uvx ruff format src tests
 scripts/screenshot.sh     # renders the --demo view to docs/screenshot.html (needs tmux)
 ```
 
+Save API calls for every Claude account: prefer the `--statusline` captures and local transcripts over the OAuth usage endpoint, which rate limits hard (persistent 429s at 30 to 60 s polls). A feature that needs usage data reads the captures first. Poll the endpoint only as a fallback, never faster than 300 s, with exponential back-off on 429.
+
 `docs/screenshot.png` is a browser screenshot of `docs/screenshot.html`. Only ever publish the `--demo` view: a real one shows your emails, homes and session titles.
 
 Releases are described in [RELEASING.md](RELEASING.md).
