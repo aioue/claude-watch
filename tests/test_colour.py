@@ -38,13 +38,13 @@ class ColourTests(unittest.TestCase):
     def test_colour_render_paints_time_and_session(self):
         row = cw.SessionRow("aaaaaaaa-1", "demo", "Title", "/x", state(5 * 60))
         text = cw.render_tree([cw.TreeNode(row)], T0, colour=True)
-        self.assertIn(f"{cw.RED} 5m 00s", text)
+        self.assertIn(f"{cw.RED} 5m", text)
         self.assertIn(f"{cw.RED}aaaaaaaa", text)
 
     def test_padding_is_applied_before_colour(self):
         row = cw.SessionRow("aaaaaaaa-1", "demo", "Title", "/x", state(5 * 60))
         line = cw.render_tree([cw.TreeNode(row)], T0, colour=True).splitlines()[3]
-        self.assertIn(f"{cw.RED}{' 5m 00s':<{cw.COL_TIME}}{cw.RESET}", line)
+        self.assertIn(f"{cw.RED}{' 5m':<{cw.COL_TIME}}{cw.RESET}", line)
         self.assertIn(f"{cw.RED}{'aaaaaaaa':<{cw.COL_SESSION}}{cw.RESET}", line)
 
     def test_state_pill_is_a_chip_on_the_row_colour(self):

@@ -41,5 +41,23 @@ class TickTests(unittest.TestCase):
         self.assertEqual(ticked[0].children[0].row.state.remaining_seconds, 90)
 
 
+class FrameStabilityTests(unittest.TestCase):
+    """Within a minute only the cases below change the text, so the live view has nothing to redraw."""
+
+    def frame(self, at: datetime, expires_in: int = 1830) -> str:
+        roots = cw._retick_roots([row("a", expires_in)], at)
+        return cw.compose_frame(now=at, width=100, colour=True, roots=roots, view=None, height=30, ui=cw.ViewState())
+
+    def test_seconds_inside_a_minute_do_not_change_the_frame(self):
+        self.assertEqual(self.frame(NOW), self.frame(NOW + timedelta(seconds=1)))
+        self.assertEqual(self.frame(NOW), self.frame(NOW + timedelta(seconds=29)))
+
+    def test_the_next_minute_changes_the_frame(self):
+        self.assertNotEqual(self.frame(NOW), self.frame(NOW + timedelta(seconds=60)))
+
+    def test_seconds_show_under_a_minute(self):
+        self.assertNotEqual(self.frame(NOW, 40), self.frame(NOW + timedelta(seconds=1), 40))
+
+
 if __name__ == "__main__":
     unittest.main()

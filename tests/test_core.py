@@ -248,9 +248,9 @@ class RenderTests(unittest.TestCase):
         child_b = cw.TreeNode(cw.SessionRow("b2", "demo", "Other", "/z", warm, "aaaaaaaa-1", "gp", False))
         parent.children = [child_a, child_b]
         text = cw.render_tree([parent], T0)
-        self.assertIn("57m 30s", text)
+        self.assertIn("57m", text)
         self.assertNotIn("left", text.split("TIME = ")[0])  # the word lives only in the legend
-        self.assertIn("-20m 00s", text)
+        self.assertIn("-20m", text)
         self.assertIn("905", text)
         self.assertIn("Desktop cache mods", text)
         self.assertRegex(text, r"├─\s+a1")
@@ -271,8 +271,16 @@ class RenderTests(unittest.TestCase):
 class DurationTests(unittest.TestCase):
     def test_format_duration(self):
         self.assertEqual(cw.format_duration(45), "45s")
-        self.assertEqual(cw.format_duration(125), "2m 05s")
+        self.assertEqual(cw.format_duration(125), "2m")
+        self.assertEqual(cw.format_duration(59), "59s")
+        self.assertEqual(cw.format_duration(60), "1m")
+        self.assertEqual(cw.format_duration(-125), "2m")
         self.assertEqual(cw.format_duration(3725), "1h 02m")
+
+    def test_format_duration_exact_keeps_seconds(self):
+        self.assertEqual(cw.format_duration(125, exact=True), "2m 05s")
+        self.assertEqual(cw.format_duration(45, exact=True), "45s")
+        self.assertEqual(cw.format_duration(3725, exact=True), "1h 02m")
 
 
 if __name__ == "__main__":

@@ -782,7 +782,9 @@ def _group_key(node: TreeNode) -> tuple[int, int]:
     return min([_sort_key(node.row)] + [_sort_key(child.row) for child in node.children])
 
 
-def format_duration(seconds: int) -> str:
+def format_duration(seconds: int, *, exact: bool = False) -> str:
+    """`3d 03h`, `1h 02m`, `5m`, `45s`. Seconds show only under a minute, where they carry information, so the
+    text changes once a minute and the live view has nothing to redraw in between. `exact` keeps `2m 05s`."""
     seconds = abs(seconds)
     days, rem = divmod(seconds, 86400)
     hours, rem = divmod(rem, 3600)
@@ -792,7 +794,7 @@ def format_duration(seconds: int) -> str:
     if hours:
         return f"{hours}h {minutes:02d}m"
     if minutes:
-        return f"{minutes}m {secs:02d}s"
+        return f"{minutes}m {secs:02d}s" if exact else f"{minutes}m"
     return f"{secs}s"
 
 
@@ -1295,7 +1297,7 @@ def render_title(colour: bool = False, width: int = 100, now: datetime | None = 
     The subtitle goes below MEDIUM_MIN columns.
     """
     subtitle = "Claude prompt cache · plan usage · sign-in" if layout_for(width).subtitle else ""
-    clock = now.astimezone().strftime("%H:%M:%S") if now is not None else ""
+    clock = now.astimezone().strftime("%H:%M") if now is not None else ""
     full = f"◆ {TITLE}  {subtitle}" if subtitle else f"◆ {TITLE}"
     left = truncate(full, max(width - len(clock) - 1, 0))
     gap = " " * max(width - visible_width(left) - len(clock), 1) if clock else ""
@@ -1944,7 +1946,7 @@ def tmux_line(roots: list[TreeNode], view: plan_usage.UsageView | None, now: dat
     ]
     if warm:
         soonest = min(warm, key=lambda state: state.remaining_seconds)
-        cache = fmt(format_duration(soonest.remaining_seconds), _colour_for(soonest))
+        cache = fmt(format_duration(soonest.remaining_seconds, exact=True), _colour_for(soonest))
         pieces = [f"{fmt('cache')} {cache}"]
     else:
         pieces = [f"{fmt('cache')} {fmt('cold', GREY)}"]
