@@ -147,7 +147,7 @@ class RenderWidthTests(unittest.TestCase):
     def test_title_line_right_aligns_the_clock(self):
         line = cw.render_title(False, 100, T0)
         self.assertEqual(len(line), 100)
-        self.assertRegex(line, r"^◆ claude-watch  Claude prompt cache · plan usage · sign-in\s+\d\d:\d\d:\d\d$")
+        self.assertRegex(line, r"^◆ claude-watch  Claude prompt cache · plan usage · sign-in\s+\d\d:\d\d$")
 
     def test_terminal_width_is_clamped_and_defaults_to_100(self):
         import os

@@ -38,6 +38,70 @@ class DrawTitle(Base):
         frame = self.out.getvalue().split(LEAVE)[0]
         self.assertEqual(frame, "\033[?2026h\033[Hone\033[K\ntwo\033[K\033[J\033[?2026l")
 
+    def written(self, t: term.LiveTerminal, text: str) -> str:
+        """What draw() wrote for `text`."""
+        self.out.truncate(0), self.out.seek(0)
+        t.draw(text)
+        return self.out.getvalue()
+
+    def test_identical_frame_writes_nothing(self) -> None:
+        with self.lt() as t:
+            t.draw("one\ntwo")
+            self.assertEqual(self.written(t, "one\ntwo"), "")
+            self.assertEqual(self.written(t, "one\ntwo\n"), "")  # same lines, trailing newline
+
+    def test_changed_line_rewrites_only_that_line(self) -> None:
+        with self.lt() as t:
+            t.draw("one\ntwo\nthree")
+            self.assertEqual(self.written(t, "one\n2\nthree"), "\033[?2026h\033[2;1H2\033[K\033[?2026l")
+
+    def test_partial_frame_has_no_full_clear(self) -> None:
+        with self.lt() as t:
+            t.draw("a\nb\nc")
+            frame = self.written(t, "a\nB\nc")
+        for forbidden in ("\033[2J", "\033[H", "\033[J", "\033c"):
+            self.assertNotIn(forbidden, frame)
+
+    def test_shorter_frame_clears_the_leftover_lines(self) -> None:
+        with self.lt() as t:
+            t.draw("a\nb\nc")
+            self.assertEqual(self.written(t, "a\nb"), "\033[?2026h\033[3;1H\033[J\033[?2026l")
+
+    def test_longer_frame_writes_the_new_lines(self) -> None:
+        with self.lt() as t:
+            t.draw("a\nb")
+            self.assertEqual(self.written(t, "a\nb\nc"), "\033[?2026h\033[3;1Hc\033[K\033[?2026l")
+
+    def test_invalidate_repaints_everything(self) -> None:
+        with self.lt() as t:
+            t.draw("one\ntwo")
+            t.invalidate()
+            self.assertEqual(self.written(t, "one\ntwo"), "\033[?2026h\033[Hone\033[K\ntwo\033[K\033[J\033[?2026l")
+
+    def test_resize_repaints_everything_even_when_the_frame_is_unchanged(self) -> None:
+        with self.lt() as t:
+            t.draw("one\ntwo")
+            t.resized = True
+            self.assertEqual(t.wait(1), "resize")
+            self.assertEqual(self.written(t, "one\ntwo"), "\033[?2026h\033[Hone\033[K\ntwo\033[K\033[J\033[?2026l")
+            self.assertEqual(self.written(t, "one\ntwo"), "")
+
+    def test_key_press_with_unchanged_frame_writes_nothing(self) -> None:
+        with self.lt() as t:
+            t.draw("one")
+            os.write(self.w, b"x")
+            self.assertEqual(t.wait(1), "x")
+            self.assertEqual(self.written(t, "one"), "")
+
+    def test_set_title_only_when_it_changes(self) -> None:
+        with self.lt() as t:
+            self.out.truncate(0), self.out.seek(0)
+            t.set_title("a")
+            t.set_title("a")
+            self.assertEqual(self.out.getvalue(), "\033]0;a\033\\")
+            t.set_title("b")
+            self.assertTrue(self.out.getvalue().endswith("\033]0;b\033\\"))
+
     def test_draw_empty(self) -> None:
         with self.lt() as t:
             self.out.truncate(0), self.out.seek(0)

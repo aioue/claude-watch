@@ -30,7 +30,7 @@ pipx install git+https://github.com/aioue/claude-watch@v1.1.4
 ```bash
 claude-watch                  # sessions active in the last 2 hours
 claude-watch --hours 6        # wider window
-claude-watch --watch 30       # live full-screen view; times tick each second, a changed transcript shows within a second, full rescan every 30s
+claude-watch --watch 30       # live full-screen view; a changed transcript shows within a second, full rescan every 30s
 claude-watch --tmux           # one line for a tmux status bar
 claude-watch --statusline     # Claude Code statusLine command: captures plan limits, no requests
 claude-watch --usage-only     # just the plan usage block
@@ -46,7 +46,7 @@ claude-watch --demo           # made-up data; reads no files, makes no network o
 
 ### Watch mode
 
-`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). It redraws every second and at once on a key press or a resize. Every second it also stats the transcripts on screen (and each subagent's meta file) and re-reads at once when one changed, so a new turn shows within about a second. A transcript is read incrementally: only the lines added since the last read are parsed (the same holds for the cost calibration), and a file that was replaced or cut short is read again from the start, so a refresh costs milliseconds even for a session of tens of MB. `SECONDS` (at least 5) is the longest gap between full rescans, which also find new sessions and subagents and refresh the T3 titles. No `inotify` or `kqueue`: polling `stat` is cheap and works the same everywhere. Piped, `--watch` prints plain frames and still sends alerts.
+`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). Every second it checks whether the frame changed and writes only the lines that differ; when nothing differs it writes nothing, so an idle pane costs the terminal almost nothing. The clock and the countdowns show minutes (`5m`, `1h 02m`), and seconds only under a minute, so most seconds change nothing. It redraws in full on a resize, and a key press shows its effect at once. Every second it also stats the transcripts on screen (and each subagent's meta file) and re-reads at once when one changed, so a new turn shows within about a second. A transcript is read incrementally: only the lines added since the last read are parsed (the same holds for the cost calibration), and a file that was replaced or cut short is read again from the start, so a refresh costs milliseconds even for a session of tens of MB. `SECONDS` (at least 5) is the longest gap between full rescans, which also find new sessions and subagents and refresh the T3 titles. No `inotify` or `kqueue`: polling `stat` is cheap and works the same everywhere. Piped, `--watch` prints plain frames and still sends alerts.
 
 | Key | Does |
 | --- | --- |
@@ -130,7 +130,7 @@ One line per Claude home, in the style of `gh auth status`: a tick, the account,
 
 One row per session, warm sessions first, soonest to expire at the top. The top-right note is the time in UTC. Cold rows whose cache expired more than an hour ago are hidden. A parent stays visible while any of its subagents is shown.
 
-- **TIME:** time left until expiry, or `-` time since expiry for cold sessions. TIME and SESSION are red under 10 minutes, orange under 30, green at 30 or more, grey once expired.
+- **TIME:** time left until expiry, or `-` time since expiry for cold sessions. Whole minutes (`12m`, `1h 02m`), with seconds only under a minute; the title clock and the countdowns in the boxes follow the same rule. `--tmux` and `--statusline` keep seconds. TIME and SESSION are red under 10 minutes, orange under 30, green at 30 or more, grey once expired.
 - **STATE:** a `WARM` pill on the row's colour, or a dim `COLD` pill.
 - **WARM-UP:** the estimated share of the 5-hour session it costs to re-warm that cache, e.g. `≈0.4%` (`<0.1%` when tiny). It is grey on warm rows (what it would cost if the cache went cold) and normal colour on cold rows (what is owed). Without a calibration it shows tokens instead (`340k`). See Re-warm estimate.
 - **↓5m:** an orange marker after TIME when the latest cache write used a 5-minute TTL and the write before it used 1 hour. Claude Code reportedly drops subscription sessions to 5m once they draw on usage credits. It also triggers an alert.

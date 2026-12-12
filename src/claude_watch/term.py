@@ -55,6 +55,8 @@ class LiveTerminal:
         self._buf = b""
         self._eof = False
         self._wake_r = self._wake_w = -1
+        self._last_lines: list[str] | None = None  # the frame on screen; None means it must be painted in full
+        self._last_title: str | None = None
 
     # -- lifecycle -------------------------------------------------------------------------
 
@@ -129,6 +131,7 @@ class LiveTerminal:
             if self.resized:
                 self.resized = False
                 self._drain_wake()
+                self.invalidate()  # the terminal may have reflowed the old frame: repaint all of it
                 return "resize"
             if self._pending:
                 return self._pending.popleft()
@@ -198,23 +201,45 @@ class LiveTerminal:
 
     # -- output ----------------------------------------------------------------------------
 
+    def invalidate(self) -> None:
+        """Forget what is on screen, so the next draw() repaints every line."""
+        self._last_lines = None
+
     def draw(self, text: str) -> None:
-        """Overwrite the previous frame from the top, line by line, so nothing blanks between refreshes."""
+        """Bring the screen to `text`, writing only what differs from the last frame.
+
+        An identical frame writes nothing. Otherwise only the changed lines are rewritten, each in place
+        (cursor move, line, erase-to-EOL), so nothing blanks and no full-screen clear is sent. The first frame,
+        and the first one after invalidate(), repaints everything.
+        """
         lines = text.splitlines()
+        previous = self._last_lines
+        if previous == lines:
+            return
         # ?2026 is synchronized output: the terminal paints the frame at once (ignored where unsupported).
-        out = ["\033[?2026h", "\033[H"]
-        # Each line is followed by erase-to-EOL, which clears leftover characters from the old frame.
-        # The last line gets no newline: on a full-height frame it would scroll the screen.
-        out.append("\033[K\n".join(lines))
-        if lines:
-            out.append("\033[K")
-        out.append("\033[J")  # clear anything below the new frame
+        out = ["\033[?2026h"]
+        if previous is None:
+            # The last line gets no newline: on a full-height frame it would scroll the screen.
+            out += ["\033[H", "\033[K\n".join(lines)]
+            if lines:
+                out.append("\033[K")
+            out.append("\033[J")  # clear anything below the new frame
+        else:
+            for index, line in enumerate(lines):
+                if index >= len(previous) or previous[index] != line:
+                    out.append(f"\033[{index + 1};1H{line}\033[K")
+            if len(lines) < len(previous):
+                out.append(f"\033[{len(lines) + 1};1H\033[J")  # the frame got shorter: clear the leftover lines
         out.append("\033[?2026l")
         self._write("".join(out))
+        self._last_lines = lines
 
     def set_title(self, text: str) -> None:
         clean = "".join(c for c in text if c.isprintable())
+        if clean == self._last_title:
+            return
         self._write(f"\033]0;{clean}\033\\")
+        self._last_title = clean
 
     def size(self) -> tuple[int, int]:
         """(columns, lines)."""

@@ -121,7 +121,7 @@ class TitleTests(unittest.TestCase):
         parent = cw.TreeNode(cw.SessionRow("a", "p", "", "", self.state(3000)))
         parent.children = [cw.TreeNode(cw.SessionRow("b", "p", "", "", self.state(125), "a"))]
         cold = cw.TreeNode(cw.SessionRow("c", "p", "", "", self.state(-5)))
-        self.assertEqual(cw.window_title([cold, parent]), "claude-watch · 2m 05s warm")
+        self.assertEqual(cw.window_title([cold, parent]), "claude-watch · 2m warm")
         self.assertEqual(cw.window_title([cold]), "claude-watch · all cold")
 
     def test_days_in_durations(self):
