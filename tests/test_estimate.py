@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from claude_watch import estimate as est
 
@@ -88,6 +90,40 @@ class Calibrate(Base):
         link.symlink_to(self.home, target_is_directory=True)
         cal = est.calibrate([self.home, link], 10, RESETS, NOW)
         self.assertEqual(cal.turns, 1)
+
+    def test_file_linked_into_two_places_counted_once(self) -> None:
+        real = self.write("a.jsonl", [line(NOW - timedelta(hours=1), self.BIG)])
+        (self.home / "proj" / "b.jsonl").symlink_to(real)  # a symlinked file
+        (self.home / "proj" / "c.jsonl").hardlink_to(real)  # a second name for the same inode
+        other = Path(self.tmp.name) / "other" / "proj"
+        other.mkdir(parents=True)
+        (other / "a.jsonl").symlink_to(real)  # the same file reached through a second home
+        found = est._transcripts([self.home, other.parent], NOW - timedelta(hours=5))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(est.calibrate([self.home, other.parent], 10, RESETS, NOW).turns, 1)
+
+    def test_distinct_files_with_the_same_name_are_both_kept(self) -> None:
+        self.write("a.jsonl", [line(NOW - timedelta(hours=1), self.BIG, "m1")])
+        other = Path(self.tmp.name) / "other" / "proj"
+        other.mkdir(parents=True)
+        (other / "a.jsonl").write_text(line(NOW - timedelta(hours=1), self.BIG, "m2") + "\n")
+        self.assertEqual(len(est._transcripts([self.home, other.parent], NOW - timedelta(hours=5))), 2)
+
+    def test_old_files_are_dropped_by_mtime_before_anything_else(self) -> None:
+        old = self.write("old.jsonl", [line(NOW - timedelta(hours=1), self.BIG)])
+        new = self.write("new.jsonl", [line(NOW - timedelta(hours=1), self.BIG, "m2")])
+        cutoff = NOW - timedelta(hours=5)
+        os.utime(old, (cutoff.timestamp() - 60, cutoff.timestamp() - 60))
+        found = est._transcripts([self.home], cutoff)
+        self.assertEqual([p.name for p in found], [new.name])
+
+    def test_no_per_file_path_resolution(self) -> None:
+        for n in range(5):
+            self.write(f"s{n}.jsonl", [line(NOW - timedelta(hours=1), self.BIG, f"m{n}")])
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            found = est._transcripts([self.home], NOW - timedelta(hours=5))
+        self.assertEqual(len(found), 5)
+        self.assertEqual(resolve.call_count, 1)  # the home, once; never each file
 
     def test_subagent_files_included(self) -> None:
         sub = self.home / "proj" / "sess" / "subagents"
