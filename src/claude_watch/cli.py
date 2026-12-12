@@ -365,23 +365,80 @@ def project_label(folder: str, home: Path | None = None) -> str:
     return folder.lstrip("-") or folder
 
 
-def _mtime_window(paths: Iterable[Path], within_seconds: float, now_ts: float) -> list[Path]:
-    recent = [p for p in paths if p.is_file() and now_ts - p.stat().st_mtime <= within_seconds]
-    return sorted(recent, key=lambda p: p.stat().st_mtime, reverse=True)
+Candidate = tuple[Path, float]  # a transcript and the mtime it was seen with: stat-ed once per scan
+
+
+def _recent(entries: Iterable[os.DirEntry[str]], within_seconds: float, now_ts: float) -> list[Candidate]:
+    """Regular files among `entries` modified within the window, newest first; one stat each, kept."""
+    recent: list[Candidate] = []
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if now_ts - mtime <= within_seconds:
+            recent.append((Path(entry.path), mtime))
+    recent.sort(key=lambda candidate: candidate[1], reverse=True)
+    return recent
 
 
 def recent_transcripts(projects_dir: Path, within_seconds: float, now_ts: float) -> list[Path]:
     """Top-level session transcripts modified within the window, newest first."""
-    if not projects_dir.is_dir():
-        return []
-    return _mtime_window(projects_dir.glob("*/*.jsonl"), within_seconds, now_ts)
+    entries = estimate.walk_transcripts(str(projects_dir), subagents=False)
+    return [path for path, _ in _recent(entries, within_seconds, now_ts)]
 
 
 def recent_subagent_transcripts(projects_dir: Path, within_seconds: float, now_ts: float) -> list[Path]:
     """Subagent transcripts modified within the window, newest first."""
-    if not projects_dir.is_dir():
-        return []
-    return _mtime_window(projects_dir.glob("*/*/subagents/agent-*.jsonl"), within_seconds, now_ts)
+    entries = estimate.walk_transcripts(str(projects_dir), sessions=False)
+    return [path for path, _ in _recent(entries, within_seconds, now_ts)]
+
+
+@dataclass(frozen=True)
+class Found:
+    """Where one scan of the Claude homes found recent transcripts, newest first, with the mtime of each.
+
+    A full scan is the expensive part of a refresh (it lists every project folder), so a live view keeps this and
+    hands it back to build_tree when only a file it already knows about changed: `restat` brings the mtimes up to
+    date with one stat per known file. New files appear at the next full scan.
+    """
+
+    top: list[Candidate]
+    sub: list[Candidate]
+
+    def restat(self) -> Found:
+        return Found(_restat(self.top), _restat(self.sub))
+
+
+def _restat(candidates: list[Candidate]) -> list[Candidate]:
+    fresh: list[Candidate] = []
+    for path, _ in candidates:
+        try:
+            fresh.append((path, os.stat(path).st_mtime))
+        except OSError:
+            continue  # gone since the scan
+    fresh.sort(key=lambda candidate: candidate[1], reverse=True)
+    return fresh
+
+
+def discover(homes: Path | Iterable[Path], within_seconds: float, now_ts: float) -> Found:
+    """Scan every home once for recent transcripts: sessions and subagents, newest copy first across homes."""
+    if isinstance(homes, Path):
+        homes = [homes]
+    top: list[Candidate] = []
+    sub: list[Candidate] = []
+    for home in homes:
+        entries = list(estimate.walk_transcripts(str(home)))
+        # Only a subagent transcript sits in a "subagents" folder (load_row tells them apart the same way).
+        in_subagents = {e.path: os.path.basename(os.path.dirname(e.path)) == "subagents" for e in entries}
+        top += _recent((e for e in entries if not in_subagents[e.path]), within_seconds, now_ts)
+        sub += _recent((e for e in entries if in_subagents[e.path]), within_seconds, now_ts)
+    # Newest copy wins across homes: sort all candidates by mtime (stable, so ties keep the home order).
+    top.sort(key=lambda candidate: candidate[1], reverse=True)
+    sub.sort(key=lambda candidate: candidate[1], reverse=True)
+    return Found(top, sub)
 
 
 def read_meta(subagent: Path) -> dict:
@@ -510,6 +567,28 @@ def files_changed(seen: dict[Path, tuple[int, int] | None]) -> bool:
     return any(_file_stamp(path) != stamp for path, stamp in seen.items())
 
 
+MIN_FULL_RESCAN_SECONDS = 10.0  # a full rescan caused by a usage fetch waits at least this long after the last one
+
+
+def plan_refresh(
+    *, last_full: float | None, now: float, every: float, new_fetch: bool, reload: bool, changed: bool
+) -> str | None:
+    """What the live view should redo this second: "full", "light" or None (nothing).
+
+    A full rescan lists every project folder in every home and recalibrates, which is thousands of filesystem calls
+    with a long history. It runs on the first frame, on `r`, every `every` seconds (--watch), and when usage was
+    fetched again but not more often than MIN_FULL_RESCAN_SECONDS. A change to a transcript already on screen is
+    a "light" refresh: the known files are stat-ed and re-read (only new lines are parsed), nothing else. A busy
+    session therefore never forces a full rescan. `last_full` and `now` are monotonic seconds.
+    """
+    if last_full is None or reload:
+        return "full"
+    age = now - last_full
+    if age >= every or (new_fetch and age >= MIN_FULL_RESCAN_SECONDS):
+        return "full"
+    return "light" if changed else None
+
+
 def load_row(path: Path, now: datetime) -> SessionRow | None:
     """Build a row for a top-level session or a subagent. None if it has no usage records yet."""
     scan = _read_scan(path)
@@ -566,11 +645,15 @@ def build_tree(
     within_seconds: float,
     now_ts: float,
     t3_db: Path | None = None,
+    found: Found | None = None,
 ) -> list[TreeNode]:
     """Recent sessions across all Claude homes as roots, with their subagents nested beneath.
 
     The same session can appear in more than one home, so each session and subagent is
     counted once, under the newest copy. Parents are looked up in every home.
+
+    `found` is the result of an earlier `discover` (kept fresh with `Found.restat`): the homes are then not scanned
+    again, so new transcripts show up at the next discover. Without it the homes are scanned here.
     """
     if isinstance(homes, Path):
         homes = [homes]
@@ -578,15 +661,9 @@ def build_tree(
     global _scan_pass
     _scan_pass += 1
 
-    # Newest copy wins: sort all candidates by mtime, then keep the first seen per key.
-    top_candidates: list[Path] = []
-    sub_candidates: list[Path] = []
-    for home in homes:
-        top_candidates += recent_transcripts(home, within_seconds, now_ts)
-        sub_candidates += recent_subagent_transcripts(home, within_seconds, now_ts)
-    by_mtime = lambda p: p.stat().st_mtime  # noqa: E731 - small sort key
-    top_candidates.sort(key=by_mtime, reverse=True)
-    sub_candidates.sort(key=by_mtime, reverse=True)
+    found = found if found is not None else discover(homes, within_seconds, now_ts)
+    top_candidates = [path for path, _ in found.top]
+    sub_candidates = [path for path, _ in found.sub]
 
     nodes: dict[tuple[str, str], TreeNode] = {}
     for path in top_candidates:
@@ -2016,9 +2093,17 @@ def main(argv: list[str] | None = None) -> int:
             return demo.other_accounts(demo_start)
         return plan_usage.other_accounts(claude_auth.config_homes(homes), args.usage_cache, now)
 
-    def collect_tree(now: datetime, view: plan_usage.UsageView | None) -> tuple[list[TreeNode], str | None]:
-        """Read transcripts and calibrate once. Returns the rows and an error message to show instead, if any."""
-        nonlocal cal
+    found: Found | None = None  # the last full scan's candidates, reused by light refreshes
+
+    def collect_tree(
+        now: datetime, view: plan_usage.UsageView | None, *, full: bool = True
+    ) -> tuple[list[TreeNode], str | None]:
+        """Read transcripts and calibrate once. Returns the rows and an error message to show instead, if any.
+
+        full=False is a light refresh: the homes are not scanned again and the calibration is kept, only the
+        transcripts already known are stat-ed and read (see plan_refresh).
+        """
+        nonlocal cal, found
         if demo is not None:
             cal = demo.calibration()
             return demo.tree(demo_start), None
@@ -2028,8 +2113,10 @@ def main(argv: list[str] | None = None) -> int:
             row = load_row(args.file, now)
             roots = [TreeNode(row)] if row is not None else []
         else:
-            roots = build_tree(homes, now, args.hours * 3600, now.timestamp(), args.t3_db)
-        cal = calibrate_session(view, homes, now) if roots else None
+            found = discover(homes, args.hours * 3600, now.timestamp()) if full or found is None else found.restat()
+            roots = build_tree(homes, now, args.hours * 3600, now.timestamp(), args.t3_db, found=found)
+        if full:
+            cal = calibrate_session(view, homes, now) if roots else None
         return roots, None
 
     def render(
@@ -2099,11 +2186,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Terminal: redraw the whole frame every second, and at once on a key or a resize, so the countdowns tick.
     # Transcripts on screen are stat-ed every second and re-read as soon as one changes (only the new lines are
-    # parsed, see _read_records). A full rescan, which also finds new sessions, still runs every refresh_every
-    # seconds, when usage is fetched again, or on `r`.
+    # parsed, see _read_records), without scanning the homes again. A full rescan, which also finds new sessions
+    # and recalibrates, runs every refresh_every seconds, when usage is fetched again (at most every
+    # MIN_FULL_RESCAN_SECONDS), or on `r`: see plan_refresh.
     roots: list[TreeNode] = []
     error: str | None = None
-    last_read: float | None = None
+    last_full: float | None = None  # monotonic time of the last full rescan
     fetched = None
     seen: dict[Path, tuple[int, int] | None] = {}
     ui = ViewState(selected=demo.SELECTED if demo is not None else None)
@@ -2113,16 +2201,28 @@ def main(argv: list[str] | None = None) -> int:
             while True:
                 now = datetime.now(UTC)
                 view = collect_usage(now)
-                due = last_read is None or time.monotonic() - last_read >= refresh_every
                 new_fetch = view is not None and view.fetched_at != fetched
-                changed = bool(seen) and files_changed(seen)
-                if (due or new_fetch or ui.reload or changed) and not args.usage_only:
+                plan = (
+                    plan_refresh(
+                        last_full=last_full,
+                        now=time.monotonic(),
+                        every=refresh_every,
+                        new_fetch=new_fetch,
+                        reload=ui.reload,
+                        changed=bool(seen) and files_changed(seen),
+                    )
+                    if not args.usage_only
+                    else None
+                )
+                if plan is not None:
                     if ui.reload:
                         collect_auth(force=True)
-                    roots, error = collect_tree(now, view)
+                    roots, error = collect_tree(now, view, full=plan == "full")
                     seen = watch_snapshot(roots)
-                    last_read = time.monotonic()
-                if view is not None:
+                    if plan == "full":
+                        last_full = time.monotonic()
+                # A fetch seen while a full rescan is held back stays pending, so the calibration follows it.
+                if view is not None and (plan == "full" or not new_fetch or args.usage_only):
                     fetched = view.fetched_at
                 shown = _retick_roots(roots, now) if roots else roots
                 if alerter is not None:

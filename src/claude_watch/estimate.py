@@ -14,6 +14,8 @@ factor per model, but the shape (re-cache a big cold session costs more) still h
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -165,24 +167,59 @@ def _parse_file(path: Path, state: _FileState) -> None:
         state.turns = list(state.by_key.values())
 
 
+def _entries(directory: str) -> list[os.DirEntry[str]]:
+    """The entries of `directory`, or none when it is missing or unreadable."""
+    try:
+        with os.scandir(directory) as entries:
+            return list(entries)
+    except OSError:
+        return []
+
+
+def walk_transcripts(root: str, *, sessions: bool = True, subagents: bool = True) -> Iterator[os.DirEntry[str]]:
+    """Transcript entries under a Claude projects folder: `*/*.jsonl` and `*/*/subagents/agent-*.jsonl`.
+
+    One directory listing per folder, no stat: a caller that wants the mtime asks the entry, which stats the
+    file once and remembers the answer. Symlinked folders are followed, as a glob would. Entries that are not
+    regular files (a folder named x.jsonl) are the caller's to skip: check `entry.is_file()`.
+    """
+    for project in _entries(root):
+        if not project.is_dir():
+            continue
+        for entry in _entries(project.path):
+            if sessions and entry.name.endswith(".jsonl"):
+                yield entry
+            if subagents and entry.is_dir():
+                for agent in _entries(os.path.join(entry.path, "subagents")):
+                    if agent.name.startswith("agent-") and agent.name.endswith(".jsonl"):
+                        yield agent
+
+
 def _transcripts(homes: list[Path], since: datetime) -> list[Path]:
-    """Real paths of transcripts modified since `since`; one symlinked home counts once."""
-    found: dict[Path, None] = {}
+    """Transcripts modified since `since`, each real file once.
+
+    Homes are often symlinks to one another (a spare account folder pointing at the live one), and a transcript
+    can be linked into several places. Counting a file twice would double its cost, so files are identified by
+    (device, inode), which is what resolve() used to establish, but from the one stat that the mtime check needs
+    anyway, not ten lstat calls per file. The mtime check comes first so old files cost nothing more.
+    """
+    found: dict[tuple[int, int], Path] = {}
     cutoff = since.timestamp()
     for home in homes:
         try:
-            root = home.resolve()
-            candidates = list(root.glob("*/*.jsonl")) + list(root.glob("*/*/subagents/agent-*.jsonl"))
+            root = str(home.resolve())  # once per home, not per file
         except OSError:
             continue
-        for path in candidates:
+        for entry in walk_transcripts(root):
             try:
-                real = path.resolve()
-                if real.stat().st_mtime >= cutoff:
-                    found[real] = None
+                if not entry.is_file():
+                    continue
+                stat = entry.stat()
             except OSError:
                 continue
-    return list(found)
+            if stat.st_mtime >= cutoff:
+                found.setdefault((stat.st_dev, stat.st_ino), Path(entry.path))
+    return list(found.values())
 
 
 def _turns_for(path: Path) -> list[_Turn]:
