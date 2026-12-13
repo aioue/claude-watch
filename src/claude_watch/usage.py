@@ -11,6 +11,10 @@ The endpoint is undocumented and rate limits aggressively, so results are cached
 restart keeps the back-off, and one successful fetch resets it.
 Claude Code's own status line also reports the same limits (`claude-watch --statusline` saves
 them); a recent capture is used instead of asking the endpoint at all.
+
+Every signed-in Claude home is its own account: each has its own token, its own cache file (see
+usage_cache_path) and so its own interval and back-off. The endpoint is asked about each at most once
+per interval.
 """
 
 from __future__ import annotations
@@ -26,24 +30,65 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 from . import auth as claude_auth
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
-# The CLI version the endpoint was observed with. Update it if the endpoint starts refusing requests.
+# Sent when the installed Claude Code's version cannot be found (see user_agent). Reports say the endpoint gives
+# clients without a claude-code/<version> User-Agent a much stricter rate limit, so the real version is sent.
 USER_AGENT = "claude-code/2.1.290"
+_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_version_from_cli: str | None = None  # `claude --version`, asked once per process and only when the path says nothing
+
+
+def claude_version(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str | None:
+    """The installed Claude Code's version, e.g. "2.1.346", or None.
+
+    The native installer links `claude` to .../versions/<version>, so the link names it at no cost and follows an
+    upgrade at once. Other installs (npm, Homebrew) fall back to `claude --version`, run once per process.
+    """
+    global _version_from_cli
+    path = shutil.which("claude")
+    if path is None:
+        return None
+    named = _VERSION.fullmatch(Path(path).resolve().name)
+    if named:
+        return named.group(0)
+    if _version_from_cli is None:
+        try:
+            result = runner([path, "--version"], capture_output=True, text=True, timeout=10, check=False)
+            found = _VERSION.search(result.stdout or "") if result.returncode == 0 else None
+        except OSError, subprocess.TimeoutExpired:
+            found = None
+        _version_from_cli = found.group(0) if found else ""
+    return _version_from_cli or None
+
+
+def user_agent() -> str:
+    """claude-code/<the installed Claude Code's version>, as Claude Code itself sends; USER_AGENT when unknown."""
+    version = claude_version()
+    return f"claude-code/{version}" if version else USER_AGENT
+
+
 KEYCHAIN_SERVICE = "Claude Code-credentials"
-DEFAULT_INTERVAL = 300  # seconds between real requests
-# Never poll faster than this, whatever --usage-interval says: the endpoint is undocumented and rate limits
-# hard, and a 429 can last hours. Slower is allowed.
-MIN_INTERVAL = DEFAULT_INTERVAL
+DEFAULT_INTERVAL = 600  # seconds between real requests: the endpoint 429s at one request per 5 minutes now and then
+# Never poll faster than this, whatever --usage-interval or the saved setting says: the endpoint is undocumented and
+# rate limits hard, and a 429 can last hours. Slower is allowed.
+MIN_INTERVAL = 300
 # After consecutive 429s the wait doubles (interval, 2x, 4x ...) up to this cap, so a long limit is not
 # probed every five minutes. A larger Retry-After from the server still wins.
 MAX_BACKOFF = 4 * 3600
+# The first wait after a 429, doubled from there: at least this, or one interval when that is longer. The
+# endpoint keeps refusing for a while after a 429, so asking again after one 5-minute interval mostly earns another.
+BACKOFF_BASE = 600
+# A 429 wait this long or longer means the polling is too eager for the endpoint: --watch offers a longer interval.
+LONG_BACKOFF = 3600
 DEFAULT_CACHE = Path.home() / ".cache" / "claude-watch" / "usage.json"
 # Plan limits Claude Code hands to the statusLine command (`claude-watch --statusline`), saved beside the cache
 # as <cache stem>.statusline.json, or <cache stem>.statusline-<account>.json for a non-default Claude home.
@@ -80,6 +125,7 @@ class UsageView:
     warning: str | None = None
     source: str | None = None  # where the numbers came from when not the endpoint, for the box note
     retry_at: datetime | None = None  # set while backing off after a failure: the next fetch waits until then
+    backoff: int | None = None  # seconds of the current wait when it follows a 429, None otherwise
 
 
 def _find_string(obj: object, key: str) -> str | None:
@@ -136,20 +182,27 @@ def keychain_service(config_dir: str | None) -> str:
     return f"{KEYCHAIN_SERVICE}-{digest}"
 
 
+_FROM_ENV = object()  # read_token / get_usage: take the account from CLAUDE_CONFIG_DIR
+
+
 def read_token(
     service: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    config_dir: str | None | object = _FROM_ENV,
 ) -> str:
     """The OAuth access token: from the Keychain on macOS, from the credentials file elsewhere.
 
-    On macOS the item is the one for the account CLAUDE_CONFIG_DIR names (see keychain_service), never
-    the default login's as a fallback. Never echoes the stored contents.
+    `config_dir` is the account, as CLAUDE_CONFIG_DIR would be set for it (None for the default login);
+    left out, it is this process's CLAUDE_CONFIG_DIR. On macOS the item is that account's (see
+    keychain_service), never the default login's as a fallback. Never echoes the stored contents.
     """
+    if config_dir is _FROM_ENV:
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    config_dir = cast(str | None, config_dir)
     if sys.platform != "darwin":
-        return read_credentials_file()
+        return read_credentials_file(Path(config_dir).expanduser() if config_dir else Path.home() / ".claude")
     if runner is subprocess.run and shutil.which("security") is None:
         raise UsageError("could not run `security` to read the Keychain")
-    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     if service is None:
         service = keychain_service(config_dir)
     try:
@@ -191,7 +244,7 @@ def fetch_usage(token: str, opener: Callable[..., object] = urllib.request.urlop
         headers={
             "Authorization": f"Bearer {token}",
             "anthropic-beta": USAGE_BETA,
-            "User-Agent": USER_AGENT,
+            "User-Agent": user_agent(),
             "Accept": "application/json",
         },
     )
@@ -295,7 +348,7 @@ def read_cached(cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> Usa
     For callers that must be fast and silent (the --tmux status line). None when nothing is cached.
     A recent status-line capture beats older endpoint numbers here too.
     """
-    record = _load_cache(cache)
+    record = _load_cache(usage_cache_path(cache, current_account()))
     saved = record.get("data") if isinstance(record.get("data"), dict) else None
     base = parse_usage(saved) if saved is not None else _EMPTY
     view = _prefer_statusline(record, base, now or datetime.now(UTC), cache, STATUSLINE_MAX_AGE)
@@ -328,19 +381,30 @@ def current_account() -> str | None:
     return account_key(os.environ.get("CLAUDE_CONFIG_DIR"))
 
 
+def _account_slug(account: str) -> str:
+    """A file-name part for a non-default account: a short readable name plus a hash of the literal path,
+    so ~/.claude-work and ~/x/.claude-work differ."""
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(account).name).strip("-")[:24]
+    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
+    return f"{name}-{digest}" if name else digest
+
+
 def statusline_path(cache: Path, account: str | None = None) -> Path:
     """Where one account's status-line capture lives: next to the usage cache and named from its stem.
 
-    Two --usage-cache names in one directory never share a capture, and each account gets its own file
-    (a short readable name plus a hash of the literal path, so ~/.claude-work and ~/x/.claude-work differ).
+    Two --usage-cache names in one directory never share a capture, and each account gets its own file.
     """
     if account is None:
         return cache.with_name(f"{cache.stem}.statusline.json")
-    name = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(account).name).strip("-")[:24]
-    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
-    return cache.with_name(
-        f"{cache.stem}.statusline-{name}-{digest}.json" if name else f"{cache.stem}.statusline-{digest}.json"
-    )
+    return cache.with_name(f"{cache.stem}.statusline-{_account_slug(account)}.json")
+
+
+def usage_cache_path(cache: Path, account: str | None = None) -> Path:
+    """Where one account's endpoint data and back-off live: `cache` itself for the default account,
+    <stem>-<account>.json beside it for any other, so no account's numbers or 429s are ever another's."""
+    if account is None:
+        return cache
+    return cache.with_name(f"{cache.stem}-{_account_slug(account)}{cache.suffix}")
 
 
 def save_statusline(payload: object, now: datetime, path: Path, account: str | None = None) -> bool:
@@ -404,10 +468,17 @@ def _overlay(base: tuple[Window, ...], captured: dict[str, Window]) -> tuple[Win
 
 
 def _prefer_statusline(
-    record: dict, base: tuple[Window, ...], now: datetime, cache: Path, max_age: int
+    record: dict,
+    base: tuple[Window, ...],
+    now: datetime,
+    cache: Path,
+    max_age: int,
+    account: str | None | object = _FROM_ENV,
 ) -> UsageView | None:
-    """A view built from the status-line capture when it is newer than the endpoint data, else None."""
-    account = current_account()  # the account the endpoint fetch would query
+    """A view built from the account's status-line capture when it is newer than its endpoint data, else None."""
+    if account is _FROM_ENV:
+        account = current_account()
+    account = cast(str | None, account)
     found = _read_statusline(statusline_path(cache, account), now, max_age, account)
     if found is None:
         return None
@@ -420,39 +491,65 @@ def _prefer_statusline(
 
 @dataclass(frozen=True)
 class AccountUsage:
-    """Plan usage for a Claude home other than the endpoint account, from its status-line capture only."""
+    """Plan usage for a Claude home other than this process's own account (see current_account)."""
 
     home: Path
     view: UsageView
 
 
-def other_accounts(homes: list[Path], cache: Path = DEFAULT_CACHE, now: datetime | None = None) -> list[AccountUsage]:
-    """Usage for every home except the endpoint account that has a fresh status-line capture, in `homes` order.
+def home_config_dir(home: Path) -> str | None:
+    """CLAUDE_CONFIG_DIR as Claude Code is run for a discovered home: unset for ~/.claude, else its path.
 
-    Reads capture files only: no endpoint request, Keychain read or subprocess, whatever the number of homes
-    (the endpoint is asked for one account, see current_account). A home with no capture, a stale one, or
-    only windows past their reset is left out.
+    The same string `claude auth status` is run with (see auth.read_login), so the Keychain item matches.
+    """
+    return None if home.expanduser() == Path.home() / ".claude" else str(home)
+
+
+def other_accounts(
+    homes: list[Path],
+    cache: Path = DEFAULT_CACHE,
+    now: datetime | None = None,
+    interval: int = DEFAULT_INTERVAL,
+    read: Callable[[str | None], str] | None = None,
+    fetch: Callable[[str], dict] | None = None,
+) -> list[AccountUsage]:
+    """Usage for every home in `homes` except this process's own account, in `homes` order.
+
+    Each account goes through get_usage on its own: its status-line capture when that is fresh, else its
+    own cache, else one request with its own token, with its own back-off. Pass only signed-in homes: a
+    home with no sign-in would show a Keychain or HTTP warning every interval. `read` takes the account's
+    CLAUDE_CONFIG_DIR value. Accounts that need a request are fetched concurrently.
     """
     now = now or datetime.now(UTC)
     endpoint = current_account()
-    found = []
+    wanted: list[tuple[Path, str | None]] = []
     seen = {endpoint}
     for home in homes:
         account = home_account(home)
         if account in seen:
             continue
         seen.add(account)
-        capture = _read_statusline(statusline_path(cache, account), now, STATUSLINE_MAX_AGE, account)
-        if capture is not None:
-            captured_at, windows = capture
-            ordered = tuple(windows[label] for _key, label in STATUSLINE_WINDOWS if label in windows)
-            found.append(AccountUsage(home, UsageView(ordered, captured_at, source=STATUSLINE_SOURCE)))
-    return found
+        wanted.append((home, home_config_dir(home)))
+    if not wanted:
+        return []
+    reader = read or (lambda config_dir: read_token(config_dir=config_dir))
+    fetcher = fetch or fetch_usage
+
+    def one(item: tuple[Path, str | None]) -> AccountUsage:
+        home, config_dir = item
+        view = get_usage(now, cache, interval, read=lambda: reader(config_dir), fetch=fetcher, config_dir=config_dir)
+        return AccountUsage(home, view)
+
+    if len(wanted) == 1:
+        return [one(wanted[0])]
+    with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+        return list(pool.map(one, wanted))
 
 
 def backoff_seconds(failures: int, interval: int, retry_after: int | None = None) -> int:
-    """Seconds to wait after the `failures`-th 429 in a row: doubled per failure, capped, or Retry-After if larger."""
-    doubled = interval * 2 ** min(max(failures - 1, 0), 16)  # the min() only keeps the number small
+    """Seconds to wait after the `failures`-th 429 in a row: BACKOFF_BASE (or the interval, when longer) doubled
+    per failure, capped, or Retry-After if larger."""
+    doubled = max(interval, BACKOFF_BASE) * 2 ** min(max(failures - 1, 0), 16)  # the min() only keeps it small
     return max(min(doubled, max(MAX_BACKOFF, interval)), retry_after or 0)
 
 
@@ -465,16 +562,27 @@ def get_usage(
     now: datetime,
     cache: Path = DEFAULT_CACHE,
     interval: int = DEFAULT_INTERVAL,
-    read: Callable[[], str] = read_token,
-    fetch: Callable[[str], dict] = fetch_usage,
+    read: Callable[[], str] | None = None,
+    fetch: Callable[[str], dict] | None = None,
+    config_dir: str | None | object = _FROM_ENV,
 ) -> UsageView:
-    """Usage from a recent status-line capture, else the cache when it is fresh, else the endpoint.
+    """One account's usage from a recent status-line capture, else its cache when fresh, else the endpoint.
 
+    `config_dir` names the account as CLAUDE_CONFIG_DIR would (None: the default login); left out, it is this
+    process's own. `cache` is the base name: the account's own file is usage_cache_path(cache, account).
     Any failure keeps the last good numbers on screen with a WARNING. A 429 or any other
     failure also blocks new requests until the back-off time, so repeated refreshes never
     hammer the endpoint or the Keychain. Consecutive 429s double the wait (see backoff_seconds);
     other failures wait one interval and leave the 429 count alone.
     """
+    if config_dir is _FROM_ENV:
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    config_dir = cast(str | None, config_dir)
+    account = account_key(config_dir)
+    read = read or (lambda: read_token(config_dir=config_dir))
+    fetch = fetch or fetch_usage
+    statusline_cache = cache
+    cache = usage_cache_path(cache, account)
     interval = max(interval, MIN_INTERVAL)
     record = _load_cache(cache)
     fetched_at = _parse_iso(record.get("fetched_at"))
@@ -486,7 +594,7 @@ def get_usage(
 
     # Claude Code's status line already knows the plan limits: when it reported more recently than the last
     # fetch, use that and skip the endpoint (and the Keychain read) altogether. A back-off does not matter then.
-    view = _prefer_statusline(record, last_good or empty, now, cache, STATUSLINE_MAX_AGE)
+    view = _prefer_statusline(record, last_good or empty, now, statusline_cache, STATUSLINE_MAX_AGE, account)
     if view is not None:
         return view
 
@@ -495,7 +603,8 @@ def get_usage(
 
     if blocked_until is not None and now < blocked_until:
         warning = f"WARNING: usage not refreshed; next try after {_clock(blocked_until)}"
-        return UsageView(last_good or empty, fetched_at, warning, retry_at=blocked_until)
+        backoff = record.get("backoff") if failures > 0 and isinstance(record.get("backoff"), int) else None
+        return UsageView(last_good or empty, fetched_at, warning, retry_at=blocked_until, backoff=backoff)
 
     try:
         data = fetch(read())
@@ -503,11 +612,11 @@ def get_usage(
         failures = max(failures, 0) + 1
         wait = backoff_seconds(failures, interval, error.retry_after)
         retry = now + timedelta(seconds=wait)
-        _save_cache(cache, {**record, "blocked_until": retry.isoformat(), "failures": failures})
+        _save_cache(cache, {**record, "blocked_until": retry.isoformat(), "failures": failures, "backoff": wait})
         shown = f"showing data from {_clock(fetched_at)}" if fetched_at else "no earlier data"
         streak = f"{failures} in a row, " if failures > 1 else ""
         warning = f"WARNING: {error}; {shown}; {streak}waiting {_format_wait(wait)}, next try after {_clock(retry)}"
-        return UsageView(last_good or empty, fetched_at, warning, retry_at=retry)
+        return UsageView(last_good or empty, fetched_at, warning, retry_at=retry, backoff=wait)
     except UsageError as error:
         retry = now + timedelta(seconds=interval)
         _save_cache(cache, {**record, "blocked_until": retry.isoformat()})

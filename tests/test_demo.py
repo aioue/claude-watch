@@ -55,6 +55,13 @@ class DemoTests(unittest.TestCase):
         self.assertIn("[running]", text)
         self.assertIn("COLD", text)
 
+    def test_own_box_is_titled_claude_whatever_the_shell_home(self):
+        # The demo is for screenshots: this shell's own CLAUDE_CONFIG_DIR must not appear in it.
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": "/home/me/.claude-private"}):
+            text = self.run_demo("--color", "never")
+        self.assertIn("Plan usage · ~/.claude ", text)
+        self.assertNotIn("claude-private", text)
+
     def test_json(self):
         data = json.loads(self.run_demo("--json"))
         self.assertEqual([w["used_percent"] for w in data["usage"]["windows"]], [45.0, 20.0, 60.0])

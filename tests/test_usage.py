@@ -642,29 +642,36 @@ class BackoffTests(unittest.TestCase):
     def saved(self):
         return json.loads(self.cache.read_text())
 
-    def test_wait_doubles_then_caps_at_four_hours(self):
+    def test_wait_starts_at_ten_minutes_doubles_then_caps_at_four_hours(self):
         waits = [pu.backoff_seconds(n, 300) for n in range(1, 10)]
-        self.assertEqual(waits[:5], [300, 600, 1200, 2400, 4800])
+        self.assertEqual(waits[:5], [600, 1200, 2400, 4800, 9600])
+        self.assertEqual(pu.backoff_seconds(1, 900), 900)  # a longer interval is the floor
         self.assertEqual(waits[-1], 4 * 3600)
         self.assertEqual(pu.backoff_seconds(500, 300), 4 * 3600)  # no overflow games
 
     def test_retry_after_wins_only_when_larger(self):
         self.assertEqual(pu.backoff_seconds(1, 300, 900), 900)
-        self.assertEqual(pu.backoff_seconds(3, 300, 100), 1200)
+        self.assertEqual(pu.backoff_seconds(3, 300, 100), 2400)
         self.assertEqual(pu.backoff_seconds(12, 300, 6 * 3600), 6 * 3600)  # server may exceed the cap
 
     def test_consecutive_429s_wait_longer_each_time(self):
         now = NOW
-        for failures, wait in ((1, 300), (2, 600), (3, 1200)):
+        for failures, wait in ((1, 600), (2, 1200), (3, 2400)):
             view = self.limited(now)
             record = self.saved()
             self.assertEqual(record["failures"], failures)
             blocked = datetime.fromisoformat(record["blocked_until"])
             self.assertEqual(blocked - now, timedelta(seconds=wait))
             self.assertIn("next try after", view.warning)
+            self.assertEqual(view.backoff, wait)
             now = blocked  # the next real attempt is when the block ends
         self.assertIn("3 in a row", view.warning)
-        self.assertIn("waiting 20m", view.warning)
+        self.assertIn("waiting 40m", view.warning)
+        # While blocked, the view still says how long this wait is.
+        blocked_view = pu.get_usage(
+            now - timedelta(seconds=1), self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(SAMPLE)
+        )
+        self.assertEqual(blocked_view.backoff, 2400)
 
     def test_first_429_has_no_streak_text(self):
         self.assertNotIn("in a row", self.limited(NOW).warning)
@@ -672,20 +679,20 @@ class BackoffTests(unittest.TestCase):
     def test_no_request_while_blocked(self):
         self.limited(NOW)
         fetch = FakeFetch(SAMPLE)
-        pu.get_usage(NOW + timedelta(seconds=299), self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
+        pu.get_usage(NOW + timedelta(seconds=599), self.cache, 300, read=lambda: FAKE_TOKEN, fetch=fetch)
         self.assertEqual(fetch.calls, 0)
 
     def test_count_survives_a_restart(self):
         self.limited(NOW)
-        self.limited(NOW + timedelta(seconds=300))
+        self.limited(NOW + timedelta(seconds=600))
         # a new process only has the file
         self.assertEqual(self.saved()["failures"], 2)
-        self.limited(NOW + timedelta(seconds=900))
+        self.limited(NOW + timedelta(seconds=1800))
         self.assertEqual(self.saved()["failures"], 3)
 
     def test_success_resets_the_count(self):
         self.limited(NOW)
-        later = NOW + timedelta(seconds=300)
+        later = NOW + timedelta(seconds=600)
         pu.get_usage(later, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(SAMPLE))
         self.assertEqual(self.saved()["failures"], 0)
         self.limited(later + timedelta(seconds=400))
@@ -693,8 +700,8 @@ class BackoffTests(unittest.TestCase):
 
     def test_other_errors_wait_one_interval_and_keep_the_count(self):
         self.limited(NOW)
-        self.limited(NOW + timedelta(seconds=300))
-        later = NOW + timedelta(seconds=900)
+        self.limited(NOW + timedelta(seconds=600))
+        later = NOW + timedelta(seconds=1800)
         pu.get_usage(later, self.cache, 300, read=lambda: FAKE_TOKEN, fetch=FakeFetch(error=pu.UsageError("boom")))
         record = self.saved()
         self.assertEqual(record["failures"], 2)
@@ -741,6 +748,6 @@ class RetryAtTests(unittest.TestCase):
                 raise pu.RateLimited(None)
 
             view = pu.get_usage(now, cache, 300, fetch=limited, read=lambda: "t")
-            self.assertEqual(view.retry_at, now + timedelta(seconds=300))
+            self.assertEqual(view.retry_at, now + timedelta(seconds=600))
             later = pu.get_usage(now + timedelta(seconds=60), cache, 300, fetch=limited, read=lambda: "t")
-            self.assertEqual(later.retry_at, now + timedelta(seconds=300))
+            self.assertEqual(later.retry_at, now + timedelta(seconds=600))

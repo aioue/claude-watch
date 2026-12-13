@@ -45,8 +45,11 @@ def copy_to_clipboard(text: str) -> bool:
 class LiveTerminal:
     """Full-screen live view. Enter hides the cursor and switches to the alternate screen; exit undoes all of it."""
 
-    def __init__(self, out: TextIO | None = None, in_fd: int | None = None) -> None:
+    def __init__(self, out: TextIO | None = None, in_fd: int | None = None, mouse: bool = False) -> None:
         self.out = out if out is not None else sys.stdout
+        # Mouse clicks come back from wait() as "click:<column>:<row>" (1-based). Only presses and releases are
+        # reported (mode 1000, SGR encoding 1006): no motion, so moving the pointer never wakes the loop.
+        self.mouse = mouse
         self.in_fd = in_fd if in_fd is not None else sys.stdin.fileno()
         self.resized = False
         self._saved_attrs: list | None = None
@@ -67,7 +70,7 @@ class LiveTerminal:
             os.set_blocking(self._wake_r, False)
             os.set_blocking(self._wake_w, False)
             # CSI 22;0t saves the title; ?1049h saves the cursor and switches screens (no DECSC needed).
-            self._write("\033[22;0t\033[?1049h\033[?25l")
+            self._write("\033[22;0t\033[?1049h\033[?25l" + ("\033[?1000h\033[?1006h" if self.mouse else ""))
             if os.isatty(self.in_fd):
                 self._saved_attrs = termios.tcgetattr(self.in_fd)
                 # cbreak: no echo, no line buffering, but ISIG stays so Ctrl-C still raises KeyboardInterrupt.
@@ -86,7 +89,7 @@ class LiveTerminal:
                 self._saved_attrs = None
         finally:
             try:
-                self._write("\033[?25h\033[?1049l\033[23;0t")
+                self._write(("\033[?1006l\033[?1000l" if self.mouse else "") + "\033[?25h\033[?1049l\033[23;0t")
             finally:
                 for fd in (self._wake_r, self._wake_w):
                     if fd >= 0:
@@ -183,6 +186,20 @@ class LiveTerminal:
                         continue
                 self._pending.append("esc")
                 break
+            if rest.startswith("[<"):
+                # SGR mouse report: ESC [ < button ; column ; row, then M (press) or m (release).
+                j = 2
+                while j < len(rest) and rest[j] in "0123456789;":
+                    j += 1
+                if j >= len(rest):
+                    break  # truncated: drop it
+                fields = rest[2:j].split(";")
+                if rest[j] == "M" and len(fields) == 3 and all(f.isdigit() for f in fields):
+                    button, column, row = (int(f) for f in fields)
+                    if button & ~(4 | 8 | 16) == 0:  # the left button, any modifier; no wheel, no motion
+                        self._pending.append(f"click:{column}:{row}")
+                i += 1 + j + 1
+                continue
             if rest[0] in "[O":
                 # CSI/SS3 sequence: parameters, then one final byte. Only plain arrows are named.
                 j = 1
@@ -209,8 +226,13 @@ class LiveTerminal:
         """Bring the screen to `text`, writing only what differs from the last frame.
 
         An identical frame writes nothing. Otherwise only the changed lines are rewritten, each in place
-        (cursor move, line, erase-to-EOL), so nothing blanks and no full-screen clear is sent. The first frame,
-        and the first one after invalidate(), repaints everything.
+        (cursor move, erase the line, the line), so no full-screen clear is sent. The first frame, and the first
+        one after invalidate(), clears the screen and repaints everything.
+
+        Each line is erased before it is written, never after: a line that fills the width leaves the cursor
+        on its last cell (pending wrap), and an erase-to-EOL sent then wipes that cell in xterm and Ghostty
+        (and so Rex), dropping the right border. Every line is placed with a cursor move, so no newline is
+        written and a full-height frame never scrolls.
         """
         lines = text.splitlines()
         previous = self._last_lines
@@ -219,15 +241,12 @@ class LiveTerminal:
         # ?2026 is synchronized output: the terminal paints the frame at once (ignored where unsupported).
         out = ["\033[?2026h"]
         if previous is None:
-            # The last line gets no newline: on a full-height frame it would scroll the screen.
-            out += ["\033[H", "\033[K\n".join(lines)]
-            if lines:
-                out.append("\033[K")
-            out.append("\033[J")  # clear anything below the new frame
+            out.append("\033[H\033[2J")
+            out += [f"\033[{index + 1};1H{line}" for index, line in enumerate(lines)]
         else:
             for index, line in enumerate(lines):
                 if index >= len(previous) or previous[index] != line:
-                    out.append(f"\033[{index + 1};1H{line}\033[K")
+                    out.append(f"\033[{index + 1};1H\033[2K{line}")
             if len(lines) < len(previous):
                 out.append(f"\033[{len(lines) + 1};1H\033[J")  # the frame got shorter: clear the leftover lines
         out.append("\033[?2026l")

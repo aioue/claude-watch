@@ -36,6 +36,7 @@ claude-watch --statusline     # Claude Code statusLine command: captures plan li
 claude-watch --usage-only     # just the plan usage block
 claude-watch --no-auth        # hide the sign-in block
 claude-watch --no-usage       # hide the plan usage block
+claude-watch --no-mouse       # --watch: ignore clicks, keep the terminal's own drag-to-select
 claude-watch --json           # the session tree as JSON
 claude-watch --color always   # force colour (auto: terminals only; NO_COLOR disables)
 claude-watch --file PATH      # one transcript
@@ -46,7 +47,7 @@ claude-watch --demo           # made-up data; reads no files, makes no network o
 
 ### Watch mode
 
-`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). Every second it checks whether the frame changed and writes only the lines that differ; when nothing differs it writes nothing, so an idle pane costs the terminal almost nothing. The clock and the countdowns show minutes (`5m`, `1h 02m`), and seconds only under a minute, so most seconds change nothing. It redraws in full on a resize, and a key press shows its effect at once. Every second it also stats the transcripts on screen (and each subagent's meta file) and re-reads at once when one changed, so a new turn shows within about a second. A transcript is read incrementally: only the lines added since the last read are parsed (the same holds for the cost calibration), and a file that was replaced or cut short is read again from the start, so a refresh costs milliseconds even for a session of tens of MB. `SECONDS` (at least 5) is the longest gap between full rescans, which also find new sessions and subagents and refresh the T3 titles. No `inotify` or `kqueue`: polling `stat` is cheap and works the same everywhere. Piped, `--watch` prints plain frames and still sends alerts.
+`--watch SECONDS` on a terminal is a live full-screen view (alternate screen, restored on exit, Ctrl-C, SIGTERM and SIGHUP). Every second it checks whether the frame changed and writes only the lines that differ, each erased before it is written (erasing after a full-width line wipes its last cell in xterm, Ghostty and Rex); when nothing differs it writes nothing, so an idle pane costs the terminal almost nothing. The clock and the countdowns show minutes (`5m`, `1h 02m`), and seconds only under a minute, so most seconds change nothing. It redraws in full on a resize, and a key press shows its effect at once. Every second it also stats the transcripts on screen (and each subagent's meta file) and re-reads at once when one changed, so a new turn shows within about a second. A transcript is read incrementally: only the lines added since the last read are parsed (the same holds for the cost calibration), and a file that was replaced or cut short is read again from the start, so a refresh costs milliseconds even for a session of tens of MB. `SECONDS` (at least 5) is the longest gap between full rescans, which also find new sessions and subagents and refresh the T3 titles. No `inotify` or `kqueue`: polling `stat` is cheap and works the same everywhere. Piped, `--watch` prints plain frames and still sends alerts.
 
 | Key | Does |
 | --- | --- |
@@ -55,7 +56,9 @@ claude-watch --demo           # made-up data; reads no files, makes no network o
 | `c` | hide or show cold rows (a cold parent stays while a child is warm) |
 | `j` / `k`, `↓` / `↑` | move a highlight over the visible rows; it follows the row when the order changes |
 | `y` | copy `cd <cwd> && claude --resume <session id>` for the highlighted row; a subagent copies its parent session. The line under the title shows `copied resume command` or `copy failed` |
-| `?` | show or hide a longer help line |
+| `?` | show or hide a longer help line (it lists every key, `U` included) |
+| `U` | check for an update and restart into it, the way this copy was installed: Homebrew (`brew update`, then `brew upgrade aioue/tap/claude-watch` when GitHub has a newer release), uv or pipx (reinstall at the newer release's tag), or a git checkout (`git pull --ff-only` when behind and the tree is clean; code on disk that changed since start also counts). The same arguments are used again; on no update the line under the title says why |
+| click a `run: ... claude auth login` hint | sign that home in, in a new pane of this terminal (see [Sign-in](#sign-in)) |
 
 A one-line grey key hint sits under the legend. When the pane is short the hint goes first, then cold subagents fold into summary rows, then the legend, then rows are cut. The working directory is the latest `cwd` in the transcript.
 
@@ -97,28 +100,38 @@ While the capture is under 10 minutes old and newer than the last endpoint fetch
 - The status line has no per-model weekly window, so the Fable row still comes from the endpoint when it is shown.
 - A window whose reset time has passed is ignored, as Claude Code itself drops it.
 - Claude Code shows whatever the command prints and has one status line, so this replaces an existing `statusLine` command. To keep your own, run both from one script: pipe the JSON to each (`tee`).
-- Each Claude account has its own capture, named from the usage cache (`usage.statusline.json` for `~/.claude`, `usage.statusline-<folder>-<hash>.json` for another home set with `CLAUDE_CONFIG_DIR`) and recording which home wrote it. The status line command inherits Claude Code's environment, so it knows the account. The box only uses the capture for the account the endpoint would query (claude-watch's own `CLAUDE_CONFIG_DIR`, else `~/.claude`). Only an unset variable is the default account: the CLI treats any set value, even `~/.claude` or a symlink to it, as a separate sign-in. Another account's capture is ignored.
-- **Other accounts:** the box also lists every other Claude home that has a fresh capture (same 10-minute rule, windows past their reset dropped), as a group headed by its `~/` path (the same name the Sign-in box uses) with its Session and Week rows. Those numbers only ever come from captures: claude-watch makes no request and no Keychain read for them, so the usage endpoint is still asked for one account. A home with no fresh capture is not listed. `--json` has a top-level `accounts` list (`home`, `fetched_at`, `source`, `windows`); `usage` is still the endpoint account. `--tmux` and `--statusline` output is unchanged.
+- Each Claude account has its own capture, named from the usage cache (`usage.statusline.json` for `~/.claude`, `usage.statusline-<folder>-<hash>.json` for another home set with `CLAUDE_CONFIG_DIR`) and recording which home wrote it. The status line command inherits Claude Code's environment, so it knows the account. Each account's rows use that account's own capture only. Only an unset variable is the default account: the CLI treats any set value, even `~/.claude` or a symlink to it, as a separate sign-in.
+- Sessions run through the Claude Agent SDK (T3 Code, for one) never run the `statusLine` command, so an account used only that way has no capture and its numbers come from the endpoint.
 
 ## What it shows
 
-The output is a title line (with the local time on the right) and three rounded boxes: Plan usage, Sign-in and Prompt cache. The width is the terminal's (100 when piped, at least 40) and is read on every redraw, so resizing works. Without colour (`--color never`, `NO_COLOR`, or piped) the layout is the same with ASCII borders, `#` and `.` bars and no escape codes. In `--watch` the terminal tab title shows the soonest warm cache.
+The output is a title line (with the usage poll interval on the right, `poll 10m`, or the local time when usage is off) and three rounded boxes: Plan usage, Sign-in and Prompt cache. The width is the terminal's (100 when piped, at least 40) and is read on every redraw, so resizing works. Without colour (`--color never`, `NO_COLOR`, or piped) the layout is the same with ASCII borders, `#` and `.` bars and no escape codes. In `--watch` the terminal tab title shows the soonest warm cache.
 
 ### Plan usage
 
 Session and weekly usage, as on the app's usage page: percent used and when each window resets.
 
-- Other Claude accounts with a status-line capture get their own Session and Week rows under their home's name, see [Claude Code status line](#claude-code-status-line-plan-usage-with-no-requests).
+- **Every signed-in account** gets its own Plan usage box, in the same format, stacked: claude-watch's own account (its `CLAUDE_CONFIG_DIR`, else `~/.claude`) first, then every other home the Sign-in box shows as signed in. With one account the title is `Plan usage`; with more, each title adds the home as the Sign-in box names it (`Plan usage · ~/.claude-work`). Each account is a separate request with its own token, its own cache file (`usage.json` for `~/.claude`, `usage-<folder>-<hash>.json` for another home) and so its own interval and back-off: one account's 429 never holds back another. A home whose sign-in has expired is not asked. In `--watch` the other accounts are re-read every 15 seconds, not every second. `--json` has a top-level `accounts` list (`home`, `fetched_at`, `source`, `warning`, `windows`); `usage` is the own account. `--tmux` and `--statusline` show the own account only.
 - A Fable row (the weekly limit for that model) sits under the session row when the usage response includes it.
 - Each window has a bar (20 cells, fewer on narrow screens), the percent used, the reset time and a countdown. Bar and percent are red over 90%, orange over 70%, green otherwise.
 - The countdown on weekly rows is red with under 12 hours left and orange with under 2 days.
 - **Pace:** once 15 minutes of the 5-hour Session, or 6 hours of a 7-day window, have passed, the row projects the percent used at reset from the time elapsed (`used × window length / elapsed`) and shows `pace 78%` (green under 90, orange up to 100). If the projection passes 100 it shows a red `hits 100% ~05:40`, the time the current rate reaches 100%. Nothing is shown for a window that is unknown, already at 100%, or too young. On a narrow box the countdown is dropped before the pace.
 - The top-right note shows when the numbers were fetched and when the next refresh is due, or `from Claude Code status line` and its time when they came from the [status line capture](#claude-code-status-line-plan-usage-with-no-requests).
-- Usage refreshes every 5 minutes (`--usage-interval`; lower values are raised to 300, since the endpoint rate limits hard). A failure keeps the last numbers on screen with a `WARNING` line and pauses new requests. After a rate limit (HTTP 429) the wait doubles on each consecutive 429 (5 min, 10, 20 ... up to 4 hours), or the `Retry-After` time when that is longer. The count is saved in the usage cache so a restart keeps it, and one successful fetch resets it. Other failures wait one interval.
+- Usage refreshes every 10 minutes (`--usage-interval`, else the saved value below; lower values are raised to 300, since the endpoint rate limits hard). A failure keeps the last numbers on screen with a `WARNING` line and pauses new requests. After a rate limit (HTTP 429) the wait starts at 10 minutes (or one interval, when that is longer) and doubles on each consecutive 429 (10 min, 20, 40 ... up to 4 hours), or the `Retry-After` time when that is longer. The count is saved in the usage cache so a restart keeps it, and one successful fetch resets it. Other failures wait one interval. The back-off runs on its own and never waits for you.
+- **Long back-offs.** When any account's 429 wait reaches an hour, `--watch` asks on the line under the title whether to ask for usage less often: `~/.claude usage is rate limited, waiting 1h 20m. Ask for usage every 20m instead of 10m? [Y/n/minutes]`. `y` or Enter takes the suggestion (double the interval), digits then Enter take that many minutes, `n` or Esc says no. It asks at most once per interval in a run. An answer takes effect at once and is saved as `usage_interval` (seconds) in `~/.config/claude-watch/config.json` (`$XDG_CONFIG_HOME` if set), which later runs use unless `--usage-interval` is given.
+- **Which limit.** The endpoint sends no rate-limit headers. Public reports in [anthropics/claude-code#30930](https://github.com/anthropics/claude-code/issues/30930) and [#31637](https://github.com/anthropics/claude-code/issues/31637) (March 2026, not confirmed by Anthropic) say the limit is per OAuth access token (about 5 requests, then 429; a refreshed token starts afresh), with a stricter bucket for clients that do not send a `claude-code/<version>` User-Agent. claude-watch sends the installed Claude Code's version (from the `claude` link's target, `.../versions/<version>`, else `claude --version` once per run; `claude-code/2.1.290` when neither works); each account has its own token, so asking several accounts does not share a limit.
 
 ### Sign-in
 
 One line per Claude home, in the style of `gh auth status`: a tick, the account, plan and when the sign-in ends, or a cross and the command that signs it in. An expired login shows its account and `sign-in expired` with that command. A home that never logged in says `not logged in`.
+
+In `--watch`, clicking a `run: ... claude auth login` hint runs that command (with `CLAUDE_CONFIG_DIR` set for that home, unset for `~/.claude`) from your home directory, in a new pane below claude-watch in the terminal it runs in: a tmux split inside tmux, a Rex block in Rex (`rex run`), an iTerm2 split in iTerm2 and a new window in Terminal.app (both by AppleScript, which macOS asks you to allow once). The pane waits for Enter when the command ends. In any other terminal the command is copied instead. Afterwards that home's sign-in is re-read every 20 seconds (one `claude auth status`) until it is signed in, for up to 10 minutes. Taking clicks means the terminal's plain drag-to-select needs its modifier (Option in iTerm2, Shift in most others); `--no-mouse` turns clicks off.
+
+**Duplicate sign-ins.** The browser decides which account a login takes: when it is already signed in to claude.ai, the login gets that account, whatever home it was for. claude-watch guards against two homes ending up on one account (same email and organisation):
+
+- It remembers which account each home was signed in to (`~/.cache/claude-watch/accounts.json`, home path to email), so after a sign-out or expiry the row still names that account, and a click runs `claude auth login --email <that account>`, which fills the address in on the login page (the copied command, where no pane can open, has it too). Whether that overrides a browser already signed in elsewhere is not verified. A home on another home's account is never remembered.
+- After a login started by a click succeeds, the pane checks which account it got. When another home already uses it, it runs `claude auth logout` for this home at once and says why: sign out of claude.ai in the browser, or open the login link in a private window, then click again.
+- A duplicate that got in another way (a login typed by hand) shows in the Sign-in box as `! <home>  <email> · same account as <first home> · sign out: CLAUDE_CONFIG_DIR=<home> claude auth logout`.
 
 - Every Claude home is listed: `~/.claude` plus each `~/.claude-*` directory that holds `.claude.json` or `projects/`. The same list is the default for the session scan; `--projects` overrides both.
 - It is read from `claude auth status --json` (`loginExpiresAt`), one call per home, run concurrently and re-read once per `--usage-interval`. The JSON reports only `loggedIn: false` for an expired login, so the `--text` output is then read for `Login: Expired` and the `Email:` line.
@@ -180,18 +193,20 @@ Sessions started by a T3 Code thread have no Claude parent transcript. They are 
 
 ## Platform notes
 
-**macOS.** The plan usage numbers need the token Claude Code keeps in the Keychain: `Claude Code-credentials` for the default login, or `Claude Code-credentials-<8 hex>` (the first 8 hex digits of the SHA-256 of the `CLAUDE_CONFIG_DIR` string, exactly as set) when `CLAUDE_CONFIG_DIR` names another home. claude-watch reads the item for the account its own `CLAUDE_CONFIG_DIR` names, never the default one as a fallback; a missing item says which home to sign in. The first run asks you to allow `security` to read it. Alerts use `osascript`, and `y` copies with `pbcopy`.
+**macOS.** The plan usage numbers need the token Claude Code keeps in the Keychain: `Claude Code-credentials` for the default login, or `Claude Code-credentials-<8 hex>` (the first 8 hex digits of the SHA-256 of the `CLAUDE_CONFIG_DIR` string, exactly as set) when `CLAUDE_CONFIG_DIR` names another home. claude-watch reads each signed-in home's own item (the item for the `CLAUDE_CONFIG_DIR` string the CLI is run with for that home), never the default one as a fallback; a missing item says which home to sign in. The first read of each item asks you to allow `security` to read it. Alerts use `osascript`, and `y` copies with `pbcopy`.
 
-**Linux.** The token is read from `.credentials.json` in `$CLAUDE_CONFIG_DIR`, else `~/.claude`. Alerts use `notify-send`. `y` copies with `wl-copy`, `xclip` or `xsel`, whichever is installed.
+**Linux.** The token is read from `.credentials.json` in each signed-in home. Alerts use `notify-send`. `y` copies with `wl-copy`, `xclip` or `xsel`, whichever is installed.
 
 **Windows** is not supported.
 
 ## Privacy
 
 - The token stays in memory. It is never printed, logged or stored.
-- The only things written are in `~/.cache/claude-watch/`: `usage.json` (the usage response: percentages and reset times, fetch times and the back-off state) and, with `--statusline`, `usage.statusline*.json` (the plan limits Claude Code passed, and when).
+- `~/.config/claude-watch/config.json` holds an interval you chose at the long back-off prompt, and nothing else. `~/.cache/claude-watch/accounts.json` holds each home's email, for the login hint.
+- A clicked sign-in writes a small script (the command shown, no secret) to a private temporary folder, which removes itself when its pane closes.
+- Everything else written is in `~/.cache/claude-watch/`: `usage.json` and one `usage-<folder>-<hash>.json` per other signed-in home (the usage response: percentages and reset times, fetch times and the back-off state) and, with `--statusline`, `usage.statusline*.json` (the plan limits Claude Code passed, and when).
 - Transcripts are read and never changed. They can contain pasted secrets, so keep the output local.
-- The only network request is the usage call to `api.anthropic.com`. `--no-usage` skips it, and `--demo` makes none.
+- The only network request is the usage call to `api.anthropic.com`, once per signed-in account per interval. `--no-usage` skips it, and `--demo` makes none.
 
 ## Caveat
 

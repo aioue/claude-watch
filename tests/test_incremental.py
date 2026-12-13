@@ -276,6 +276,9 @@ class WatchLoopTests(TempCase):
         script = list(between_frames)
 
         class FakeTerminal:
+            def __init__(self, **_options):
+                pass
+
             def __enter__(self):
                 return self
 

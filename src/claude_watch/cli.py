@@ -43,7 +43,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import __version__, estimate, tail, term
+from . import __version__, estimate, launch, settings, tail, term, update
 from . import alerts as claude_alerts
 from . import auth as claude_auth
 from . import usage as plan_usage
@@ -66,6 +66,7 @@ FULL_MIN = 100
 MEDIUM_MIN = 80
 NARROW_MIN = 60
 MIN_AUTH_BOX = 60  # side by side, the narrowest Sign-in box (cells) the Plan usage box may leave
+MIN_AUTH_ROWS = 3  # side by side, the Sign-in box is at least this many rows tall inside
 MIN_WIDTH = 40
 UNTITLED_THREAD = "T3 thread (title not found)"
 # Sessions started by a T3 Code thread open with this sender line in their first user message.
@@ -1246,9 +1247,12 @@ def render_tree(
     if roots and not shown_roots and not message:
         message = "Every cache is cold (c shows them)."
     if message or not shown_roots:
-        return "\n".join(
-            box("Prompt cache", note, [message or "No sessions with cache activity in this window."], width, colour)
-        )
+        lines = box("Prompt cache", note, [message or "No sessions with cache activity in this window."], width, colour)
+        # The key hints (and the ? help line) still show, so the keys stay findable when there are no rows.
+        footer = [line for hint in hints for line in _wrap_hint(hint, width - 2)]
+        if max_lines is None or len(lines) + len(footer) <= max_lines:
+            lines += [_paint(truncate("  " + line, width), GREY if colour else None) for line in footer]
+        return "\n".join(lines)
     inner = width - 4
     if layout.short_pill:
         header = f"{'TIME':<{COL_TIME}}{'S':<{COL_PILL_SHORT}}TITLE"
@@ -1263,7 +1267,7 @@ def render_tree(
     kwargs = dict(layout=layout, inner=inner, colour=colour, cal=cal, selected=selected)
     rows = _table_rows(shown_roots, collapse_cold=False, **kwargs)
     legend = _legend(cal, width)
-    footer = list(hints)
+    footer = [line for hint in hints for line in _wrap_hint(hint, width - 2)]
     overflow = 0
 
     def too_tall(rows: list, extra: int) -> bool:
@@ -1291,13 +1295,36 @@ def render_tree(
     return "\n".join(lines)
 
 
-def render_title(colour: bool = False, width: int = 100, now: datetime | None = None) -> str:
-    """The banner at the top of the screen, with the local time right-aligned when `now` is given.
+def _wrap_hint(hint: str, width: int) -> list[str]:
+    """A key-hint line wrapped to `width` cells between its " · " items, so no key is cut off a narrow pane.
+
+    An item wider than the pane on its own is word-wrapped.
+    """
+    if width <= 0 or visible_width(hint) <= width:
+        return [hint]
+    lines: list[str] = []
+    current = ""
+    for item in hint.split(" · "):
+        pieces = textwrap.wrap(item, width) if visible_width(item) > width else [item]
+        for piece in pieces:
+            joined = f"{current} · {piece}" if current else piece
+            if current and visible_width(joined) > width:
+                lines.append(current)
+                current = piece
+            else:
+                current = joined
+    if current:
+        lines.append(current)
+    return lines
+
+
+def render_title(colour: bool = False, width: int = 100, now: datetime | None = None, right: str | None = None) -> str:
+    """The banner at the top of the screen, with `right` right-aligned, else the local time when `now` is given.
 
     The subtitle goes below MEDIUM_MIN columns.
     """
     subtitle = "Claude prompt cache · plan usage · sign-in" if layout_for(width).subtitle else ""
-    clock = now.astimezone().strftime("%H:%M") if now is not None else ""
+    clock = right if right is not None else now.astimezone().strftime("%H:%M") if now is not None else ""
     full = f"◆ {TITLE}  {subtitle}" if subtitle else f"◆ {TITLE}"
     left = truncate(full, max(width - len(clock) - 1, 0))
     gap = " " * max(width - visible_width(left) - len(clock), 1) if clock else ""
@@ -1402,13 +1429,27 @@ def render_auth(
     """
     lines: list[str] = []
     width = max((len(claude_auth.tilde(login.home)) for login in logins), default=0) + 2
+    same = claude_auth.duplicates(logins)
 
     def paint(text: str, tint: str | None) -> str:
         return _paint(text, tint if colour else None)
 
     for login in logins:
         home = f"{claude_auth.tilde(login.home):<{width}}"
+        # The hint stays short enough for one row; a click on it adds --email for the remembered account.
         hint = paint(f"run: {claude_auth.login_command(login.home)}", GREY)
+        if login.home in same:
+            # Two homes on one account is almost always a mistaken sign-in (the browser was signed in to the
+            # other account). Say so, with how to sign this one out.
+            first = claude_auth.tilde(same[login.home])
+            fix = f"CLAUDE_CONFIG_DIR={claude_auth.tilde(login.home)} claude auth logout"
+            parts = [
+                paint(login.email, YELLOW),
+                paint(f"same account as {first}", ORANGE),
+                paint(f"sign out: {fix}", GREY),
+            ]
+            lines += _wrap_auth_row(paint("!", ORANGE), home, parts, inner)
+            continue
         tick, cross, bang = paint("✓", GREEN), paint("✗", RED), paint("!", ORANGE)
         email = [paint(login.email, YELLOW)] if login.email else []
         if login.error:
@@ -1416,7 +1457,8 @@ def render_auth(
         elif login.expired:
             lines += _wrap_auth_row(cross, home, email + [paint("sign-in expired", RED), hint], inner)
         elif not login.logged_in:
-            lines += _wrap_auth_row(cross, home, [paint("not logged in", RED), hint], inner)
+            known = [paint(login.known_email, YELLOW)] if login.known_email else []
+            lines += _wrap_auth_row(cross, home, known + [paint("not logged in", RED), hint], inner)
         elif login.expires_at is None:
             details = email + ([login.plan] if login.plan else []) + ["end of sign-in not reported"]
             lines += _wrap_auth_row(tick, home, details, inner)
@@ -1612,25 +1654,34 @@ def usage_body(view: plan_usage.UsageView, now: datetime, colour: bool, layout: 
     return body
 
 
-def box_body(
-    view: plan_usage.UsageView,
-    others: list[plan_usage.AccountUsage],
-    now: datetime,
-    colour: bool,
-    layout: Layout,
-    inner: int,
-) -> list[str]:
-    """The Plan usage box rows: the endpoint account's, then one titled group per other account.
+def _own_home() -> Path:
+    """The home of this process's own account, whose Plan usage box comes first."""
+    account = plan_usage.current_account()
+    return Path(account) if account else claude_auth.DEFAULT_CONFIG
 
-    The endpoint account's rows are unchanged. Each other account gets its home's tilde path (as in the
-    Sign-in box) and its Session and Week rows from the status-line capture; accounts without a fresh
-    capture are not listed at all, since the Sign-in box already names every home.
+
+USAGE_TITLE = "Plan usage"
+# After a click starts a sign-in, that one home's sign-in is re-read this often (one `claude auth status`) until it
+# is signed in or AUTH_FAST_WINDOW seconds pass, so its row turns green soon after the login finishes.
+AUTH_FAST_SECONDS = 20
+AUTH_FAST_WINDOW = 600
+PROMPT_DELAY_LIMIT = 9999  # minutes: a typed interval is capped here
+# How often --watch re-reads the other accounts' usage (cache files; a request only when one is due).
+OTHERS_POLL_SECONDS = 15
+
+
+def usage_boxes(
+    view: plan_usage.UsageView, others: list[plan_usage.AccountUsage] | None
+) -> list[tuple[str, plan_usage.UsageView]]:
+    """(box title, view) per account: this process's own first, then each other signed-in account.
+
+    Every account gets the same Plan usage box. Alone, its title is just "Plan usage"; with others, each title
+    adds the account's home as the Sign-in box names it, so the boxes can be told apart.
     """
-    rows = usage_body(view, now, colour, layout, inner)
-    for account in others:
-        rows.append(_paint(truncate(claude_auth.tilde(account.home), inner), YELLOW if colour else None))
-        rows += usage_body(account.view, now, colour, layout, inner)
-    return rows
+    if not others:
+        return [(USAGE_TITLE, view)]
+    accounts = [(_own_home(), view)] + [(account.home, account.view) for account in others]
+    return [(f"{USAGE_TITLE} · {claude_auth.tilde(home)}", shown) for home, shown in accounts]
 
 
 def render_usage(
@@ -1644,12 +1695,15 @@ def render_usage(
 ) -> list[str]:
     """The Plan usage box: a bar, percent used and when each window resets, as in the app's usage page.
 
-    `layout` defaults to the one for `width`; side by side the box is narrower than the screen, so the
-    caller passes the screen's layout.
+    One box per account (see usage_boxes), stacked. `layout` defaults to the one for `width`; side by side
+    the box is narrower than the screen, so the caller passes the screen's layout.
     """
     layout = layout or layout_for(width)
-    body = box_body(view, others or [], now, colour, layout, width - 4)
-    return box("Plan usage", _usage_note(view, now, interval), body, width, colour)
+    lines: list[str] = []
+    for title, shown in usage_boxes(view, others):
+        body = usage_body(shown, now, colour, layout, width - 4)
+        lines += box(title, _usage_note(shown, now, interval), body, width, colour)
+    return lines
 
 
 def _clock(moment: datetime) -> str:
@@ -1720,7 +1774,8 @@ KEY_HINT = "q quit · r re-read · c {cold} cold · j/k select · y copy resume 
 HELP_LINE = (
     "q/esc quit · r re-read transcripts and sign-in now · c hide or show cold rows · "
     "j/k or ↑/↓ move the highlight · y copy `cd <dir> && claude --resume <id>` for the highlighted row "
-    "(a subagent copies its parent session)"
+    "(a subagent copies its parent session) · click a sign-in's `run:` hint to run it in a new pane · "
+    "U check for an update and restart into it"
 )
 ALERT_SECONDS = 10  # how long an alert stays on the line under the title
 COPY_SECONDS = 4
@@ -1740,10 +1795,48 @@ class ViewState:
     quit: bool = False
     reload: bool = False  # re-read transcripts and sign-in now
     copy: bool = False  # copy the selected row's resume command
+    click: tuple[int, int] | None = None  # a left click: (column, row), 1-based
+    prompt: Prompt | None = None  # a question on the line under the title, answered with keys
+    answer: int | None = None  # one-shot: the minutes the prompt was answered with
+    declined: bool = False  # one-shot: the prompt was answered no
+    update: bool = False  # one-shot: look for an update and restart into it (U)
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """A yes / no / value question: Y or Enter takes `default` (or what was typed), N or Esc declines."""
+
+    question: str
+    default: int  # minutes
+    typed: str = ""
+
+    def line(self) -> str:
+        return f"{self.question} [Y/n/minutes]: {self.typed}_"
+
+
+def _prompt_key(state: ViewState, prompt: Prompt, key: str) -> ViewState:
+    """Keys while a prompt is up: digits type a value, Y/Enter accept, N/Esc decline, q still quits."""
+    if key in ("y", "Y", "\n", "\r"):
+        minutes = int(prompt.typed) if prompt.typed else prompt.default
+        return replace(state, prompt=None, answer=minutes)
+    if key in ("n", "N", "esc"):
+        return replace(state, prompt=None, declined=True)
+    if key == "q":
+        return replace(state, quit=True)
+    if key.isdigit() and len(prompt.typed) < 4:
+        return replace(state, prompt=replace(prompt, typed=prompt.typed + key))
+    if key in ("\x7f", "\b"):
+        return replace(state, prompt=replace(prompt, typed=prompt.typed[:-1]))
+    return state
 
 
 def handle_key(state: ViewState, key: str | None) -> ViewState:
     """The state after one key press. Pure: the loop does the I/O the flags ask for. Unknown keys change nothing."""
+    if key is not None and key.startswith("click:"):
+        _, column, row = key.split(":")
+        return replace(state, click=(int(column), int(row)))
+    if state.prompt is not None and key is not None:
+        return _prompt_key(state, state.prompt, key)
     if key in ("q", "esc"):
         return replace(state, quit=True)
     if key == "r":
@@ -1758,6 +1851,8 @@ def handle_key(state: ViewState, key: str | None) -> ViewState:
         return replace(state, copy=True)
     if key == "?":
         return replace(state, show_help=not state.show_help)
+    if key == "U":
+        return replace(state, update=True)
     return state
 
 
@@ -1795,6 +1890,71 @@ class Flash:
 
     text: str
     colour: str
+
+
+def start_login(login: claude_auth.Login, logins: list[claude_auth.Login]) -> Flash:
+    """Open `claude auth login` for this home in a new pane of this terminal; else copy the command. The message."""
+    name = claude_auth.tilde(login.home)
+    email = login.known_email or login.email
+    # Accounts other homes are signed in to: a login that lands on one of them is signed straight out again.
+    taken = [
+        (key[0], key[1], claude_auth.tilde(other.home))
+        for other in logins
+        if other.home != login.home and (key := claude_auth.account_key(other)) is not None
+    ]
+    argv = launch.login_argv(login.home, email)
+    where = launch.open_in_terminal(argv, Path.home(), f"sign in {name}", after=launch.guard_argv(login.home, taken))
+    if where is not None:
+        return Flash(f"signing in {name} in a new {where} pane", GREEN)
+    command = claude_auth.login_hint(login)
+    if term.copy_to_clipboard(command):
+        return Flash(f"copied `{command}`: no pane could be opened here, paste it in a terminal", ORANGE)
+    return Flash(f"could not open a pane or copy; run `{command}`", ORANGE)
+
+
+def long_backoff_question(
+    view: plan_usage.UsageView | None, others: list[plan_usage.AccountUsage], interval: int
+) -> Prompt | None:
+    """Offer a longer usage interval when any account is in a 429 wait of LONG_BACKOFF or more, else None.
+
+    The back-off itself carries on without an answer; this only asks whether to poll less often from now on.
+    """
+    accounts = ([(claude_auth.tilde(_own_home()), view)] if view is not None else []) + [
+        (claude_auth.tilde(account.home), account.view) for account in others
+    ]
+    for name, shown in accounts:
+        if shown.backoff is not None and shown.backoff >= plan_usage.LONG_BACKOFF:
+            minutes = max(interval // 60, 1)
+            return Prompt(
+                f"{name} usage is rate limited, waiting {format_duration(shown.backoff)}. "
+                f"Ask for usage every {minutes * 2}m instead of {minutes}m?",
+                minutes * 2,
+            )
+    return None
+
+
+def login_at(frame: str, column: int, row: int, logins: list[claude_auth.Login]) -> claude_auth.Login | None:
+    """The sign-in whose `run: <login command>` hint is under a click at (column, row), 1-based cells, or None.
+
+    The hint is found in the frame as drawn, so it works wherever the Sign-in box sits. A hint cut short by a
+    narrow box still matches the home whose command it starts. The click must land on the hint's text.
+    """
+    lines = _ANSI.sub("", frame).split("\n")
+    if not 1 <= row <= len(lines):
+        return None
+    line = lines[row - 1]
+    commands = {claude_auth.login_command(login.home): login for login in logins}
+    start = line.find("run: ")
+    while start != -1:
+        shown = line[start + 5 :].split(" │")[0].split(" |")[0].rstrip().rstrip("…")
+        first = visible_width(line[:start]) + 1
+        last = first + visible_width("run: " + shown) - 1
+        if first <= column <= last and shown:
+            matches = [login for command, login in commands.items() if command.startswith(shown) or shown == command]
+            if len(matches) == 1:
+                return matches[0]
+        start = line.find("run: ", start + 1)
+    return None
 
 
 def alert_rows(roots: list[TreeNode], cal: estimate.Calibration | None) -> list[claude_alerts.RowInfo]:
@@ -1856,33 +2016,61 @@ def compose_frame(
     """
     layout = layout_for(width)
     others = others or []
-    parts = [render_title(colour, width, now), ""]  # a blank line under the banner
+    # Top right: the usage poll interval while usage is shown (the cache box keeps the clock), else the time.
+    poll = f"poll {format_duration(usage_interval)}" if view is not None else None
+    parts = [render_title(colour, width, now, poll), ""]  # a blank line under the banner
     if flash is not None:
         parts.append(_paint(truncate(flash.text, width), flash.colour if colour else None))
     auth_inner = width - 4
     if layout.side_by_side and view is not None and logins is not None:
-        # Two boxes joined line by line. The usage box gets the width its rows and top-border note need
-        # and Sign-in gets the rest, so Sign-in wraps as little as possible; usage never gives up more than
-        # it must (Sign-in keeps at least MIN_AUTH_BOX). Both bodies are padded with blank rows to one
-        # height, whichever box wrapped taller, so the borders line up.
-        note = _usage_note(view, now, usage_interval)
+        # Usage and Sign-in joined line by line. The usage boxes get the width their rows and top-border notes
+        # need and Sign-in gets the rest, so Sign-in wraps as little as possible; usage never gives up more than
+        # it must (Sign-in keeps at least MIN_AUTH_BOX).
+        accounts = usage_boxes(view, others)
+        notes = [_usage_note(shown, now, usage_interval) for _title, shown in accounts]
+        # Room for each box's top border: its title, its note and the border's own cells.
+        heads = max(
+            visible_width(title) + visible_width(note) + 9 for (title, _), note in zip(accounts, notes, strict=True)
+        )
         # The usage bars may shrink (down to 12 cells) to give Sign-in room: keep the widest bar that
         # leaves Sign-in with its fewest rows, so a login command isn't broken while bar cells are spare.
         options = []
         for cells in sorted({layout.bar_cells, min(16, layout.bar_cells), min(12, layout.bar_cells)}, reverse=True):
             trial = replace(layout, bar_cells=cells)
-            natural = max((visible_width(row) for row in box_body(view, others, now, colour, trial, width)), default=0)
-            split = min(max(natural + 4, visible_width(note) + 19), width - MIN_AUTH_BOX)
+            rows = [row for _title, shown in accounts for row in usage_body(shown, now, colour, trial, width)]
+            natural = max((visible_width(row) for row in rows), default=0)
+            split = min(max(natural + 4, heads), width - MIN_AUTH_BOX)
             options.append((len(render_auth(logins, now, colour, width - split - 4)), -cells, trial, split))
         _, _, layout, left = min(options, key=lambda option: option[:2])
-        usage_rows = box_body(view, others, now, colour, layout, left - 4)
-        auth_rows = render_auth(logins, now, colour, width - left - 4)
-        height_rows = max(len(usage_rows), len(auth_rows))
-        usage_rows += [""] * (height_rows - len(usage_rows))
-        auth_rows = auth_rows + [""] * (height_rows - len(auth_rows))
-        usage_box = box("Plan usage", note, usage_rows, left, colour)
-        auth_box = box("Sign-in", "", auth_rows, width - left, colour)
-        parts += [a + b for a, b in zip(usage_box, auth_box, strict=True)]
+        right = width - left
+        auth_rows = render_auth(logins, now, colour, right - 4)
+        auth_rows += [""] * max(MIN_AUTH_ROWS - len(auth_rows), 0)
+        # Two columns: the first usage boxes on the left, Sign-in and the remaining usage boxes on the right. The
+        # split leaves the least empty space (ties keep more on the left).
+        heights = [len(usage_body(shown, now, colour, layout, left - 4)) + 2 for _title, shown in accounts]
+        auth_height = len(auth_rows) + 2
+        keep = min(
+            range(1, len(accounts) + 1),
+            key=lambda k: (abs(sum(heights[:k]) - auth_height - sum(heights[k:])), -k),
+        )
+        columns: list[list[tuple[str, str, list[str], int]]] = [[], []]
+        for index, ((title, shown), note) in enumerate(zip(accounts, notes, strict=True)):
+            cell = left if index < keep else right
+            columns[index >= keep].append((title, note, usage_body(shown, now, colour, layout, cell - 4), cell))
+        columns[1].insert(0, ("Sign-in", "", auth_rows, right))
+        # The shorter column's last box takes the spare rows so the borders line up, unless that box is Sign-in:
+        # Sign-in never grows empty rows, and blank space sits below it instead.
+        tall = [sum(len(body) + 2 for _t, _n, body, _w in column) for column in columns]
+        short = 0 if tall[0] < tall[1] else 1
+        if columns[short][-1][0] != "Sign-in":
+            columns[short][-1][2].extend([""] * abs(tall[0] - tall[1]))
+        left_lines, right_lines = (
+            [line for title, note, body, cell in column for line in box(title, note, body, cell, colour)]
+            for column in columns
+        )
+        left_lines += [" " * left] * (len(right_lines) - len(left_lines))
+        right_lines += [" " * right] * (len(left_lines) - len(right_lines))
+        parts += [a + b for a, b in zip(left_lines, right_lines, strict=True)]
     else:
         if view is not None:
             parts += render_usage(view, now, usage_interval, colour, width, layout, others)
@@ -2010,15 +2198,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--usage-interval",
         type=int,
-        default=plan_usage.DEFAULT_INTERVAL,
+        default=None,
         metavar="SECONDS",
-        help="seconds between real usage requests (default 300; lower values are raised to 300, "
-        "and repeated HTTP 429s back off up to 4 hours)",
+        help="seconds between real usage requests (default: the saved value, else 600; lower values are raised "
+        "to 300; HTTP 429s back off from 10 minutes, doubling up to 4 hours)",
     )
     parser.add_argument(
         "--usage-cache", type=Path, default=plan_usage.DEFAULT_CACHE, help="where usage numbers are cached"
     )
     parser.add_argument("--no-alerts", action="store_true", help="--watch: no desktop notifications")
+    parser.add_argument(
+        "--no-mouse",
+        action="store_true",
+        help="--watch: do not take mouse clicks (the terminal keeps plain drag-to-select)",
+    )
     parser.add_argument(
         "--alert-minutes",
         type=float,
@@ -2041,13 +2234,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # The usage endpoint rate limits hard, so polling faster than the default is never allowed (get_usage
     # clamps too); clamp here as well so the "next refresh" note and the sign-in re-read use the real value.
-    args.usage_interval = max(args.usage_interval, plan_usage.MIN_INTERVAL)
+    saved = None if args.demo else settings.usage_interval()  # --demo reads no files
+    args.usage_interval = max(args.usage_interval or saved or plan_usage.DEFAULT_INTERVAL, plan_usage.MIN_INTERVAL)
     demo = None
     demo_start = datetime.now(UTC)
     if args.demo:
         from . import demo  # only now: the fake data is never loaded in a real run
 
         args.no_alerts = True  # no desktop notifications for made-up caches
+        # The own account's box is titled with its home; the demo's is always ~/.claude, never this shell's.
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         homes: list[Path] = []
     else:
         homes = args.projects or default_projects()
@@ -2069,14 +2265,26 @@ def main(argv: list[str] | None = None) -> int:
     cal: estimate.Calibration | None = None
     alerter = None if args.no_alerts else claude_alerts.Alerter(args.alert_minutes, args.alert_percent)
 
+    # A home whose sign-in was started from a click: (home, give up at, last read), re-read alone until it is in.
+    signing_in: tuple[Path, float, float] | None = None
+
     def collect_auth(force: bool = False) -> list[claude_auth.Login]:
-        nonlocal logins, auth_read_at
+        nonlocal logins, auth_read_at, signing_in
         if not auth_on:
             return []
         if demo is not None:
             return demo.logins(demo_start)
+        if signing_in is not None and not force:
+            home, until, last = signing_in
+            moment = time.monotonic()
+            if moment >= until:
+                signing_in = None
+            elif moment - last >= AUTH_FAST_SECONDS:
+                fresh = claude_auth.read_login(home)
+                logins = claude_auth.remember([fresh if login.home == home else login for login in logins])
+                signing_in = None if fresh.logged_in else (home, until, moment)
         if force or auth_read_at is None or time.monotonic() - auth_read_at >= args.usage_interval:
-            logins = claude_auth.read_logins(claude_auth.config_homes(homes))
+            logins = claude_auth.remember(claude_auth.read_logins(claude_auth.config_homes(homes)))
             auth_read_at = time.monotonic()
         return logins
 
@@ -2087,13 +2295,38 @@ def main(argv: list[str] | None = None) -> int:
             return demo.usage_view(demo_start)
         return plan_usage.get_usage(now, args.usage_cache, args.usage_interval)
 
+    usage_logins: list[claude_auth.Login] = []
+    usage_logins_at: float | None = None
+
+    def signed_in_homes() -> list[Path]:
+        """Homes signed in now: the Sign-in box's reading, or with that box off, one read per usage interval."""
+        nonlocal usage_logins, usage_logins_at
+        if auth_on:
+            source = collect_auth()
+        else:
+            if usage_logins_at is None or time.monotonic() - usage_logins_at >= args.usage_interval:
+                usage_logins = claude_auth.read_logins(claude_auth.config_homes(homes))
+                usage_logins_at = time.monotonic()
+            source = usage_logins
+        return [login.home for login in source if login.logged_in]
+
+    others_read: tuple[float, list[plan_usage.AccountUsage]] | None = None  # (monotonic time, accounts)
+
     def collect_others(now: datetime) -> list[plan_usage.AccountUsage]:
-        """Other accounts' usage from their status-line captures: file reads only, never an endpoint request."""
+        """Every other signed-in account's usage, each with its own cache, token and back-off (see get_usage).
+
+        Re-read at most every OTHERS_POLL_SECONDS, not on every one-second redraw: the views carry their own
+        fetch and retry times, so the notes keep counting down, and a due fetch waits at most that long.
+        """
+        nonlocal others_read
         if not usage_on:
             return []
         if demo is not None:
             return demo.other_accounts(demo_start)
-        return plan_usage.other_accounts(claude_auth.config_homes(homes), args.usage_cache, now)
+        if others_read is None or time.monotonic() - others_read[0] >= OTHERS_POLL_SECONDS:
+            found = plan_usage.other_accounts(signed_in_homes(), args.usage_cache, now, args.usage_interval)
+            others_read = (time.monotonic(), found)
+        return others_read[1]
 
     found: Found | None = None  # the last full scan's candidates, reused by light refreshes
 
@@ -2198,8 +2431,9 @@ def main(argv: list[str] | None = None) -> int:
     seen: dict[Path, tuple[int, int] | None] = {}
     ui = ViewState(selected=demo.SELECTED if demo is not None else None)
     flash: tuple[Flash, float] | None = None  # the message and the monotonic time it expires
+    asked_at_interval: int | None = None  # the interval the back-off prompt was last shown for: once per interval
     try:
-        with term.LiveTerminal() as lt:
+        with term.LiveTerminal(mouse=not args.no_mouse) as lt:
             while True:
                 now = datetime.now(UTC)
                 view = collect_usage(now)
@@ -2240,6 +2474,14 @@ def main(argv: list[str] | None = None) -> int:
                 ui = replace(ui, reload=False, copy=False)
                 if flash is not None and time.monotonic() >= flash[1]:
                     flash = None
+                if ui.prompt is None and asked_at_interval != args.usage_interval:
+                    question = long_backoff_question(view, collect_others(now), args.usage_interval)
+                    if question is not None:
+                        ui = replace(ui, prompt=question)
+                        asked_at_interval = args.usage_interval
+                shown_flash = (
+                    Flash(ui.prompt.line(), ORANGE) if ui.prompt is not None else (flash[0] if flash else None)
+                )
                 columns, lines = lt.size()
                 frame = render(
                     view,
@@ -2249,7 +2491,7 @@ def main(argv: list[str] | None = None) -> int:
                     width=max(MIN_WIDTH, columns),
                     height=lines,
                     ui=ui,
-                    flash=flash[0] if flash else None,
+                    flash=shown_flash,
                 )
                 if not args.usage_only:
                     lt.set_title(window_title(shown))
@@ -2257,8 +2499,36 @@ def main(argv: list[str] | None = None) -> int:
                 ui = handle_key(ui, lt.wait(1.0))  # a key or a resize returns at once, so it redraws at once
                 if ui.quit:
                     return 0
+                if ui.answer is not None:
+                    seconds = max(min(ui.answer, PROMPT_DELAY_LIMIT) * 60, plan_usage.MIN_INTERVAL)
+                    args.usage_interval = asked_at_interval = seconds
+                    where = settings.save({"usage_interval": seconds})
+                    every = format_duration(seconds)
+                    text = f"usage asked every {every} from now on (saved in {claude_auth.tilde(where)})"
+                    flash = (Flash(text, GREEN), time.monotonic() + COPY_SECONDS)
+                if ui.click is not None and auth_on:
+                    target = login_at(frame, *ui.click, collect_auth())
+                    if target is not None:
+                        flash = (start_login(target, collect_auth()), time.monotonic() + COPY_SECONDS)
+                        signing_in = (target.home, time.monotonic() + AUTH_FAST_WINDOW, time.monotonic())
+                if ui.update:
+                    # Say so first: a Homebrew upgrade can take a while, and the loop waits for it.
+                    checking = Flash("checking for an update…", GREY)
+                    lt.draw(
+                        render(
+                            view, shown, now, error, width=max(MIN_WIDTH, columns), height=lines, ui=ui, flash=checking
+                        )
+                    )
+                    outcome = update.check_and_update(__version__)
+                    if outcome.restart:
+                        raise update.restart_command(update.detect())
+                    flash = (Flash(outcome.message, GREEN if outcome.ok else ORANGE), time.monotonic() + ALERT_SECONDS)
+                ui = replace(ui, answer=None, declined=False, click=None, update=False)
     except KeyboardInterrupt:
         return 0
+    except update.Restart as restart:  # raised inside the live view, so the terminal is already restored
+        restart.exec()
+        return 0  # not reached: exec replaces this process
 
 
 def run_tmux(args: argparse.Namespace, homes: list[Path]) -> int:

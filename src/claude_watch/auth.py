@@ -16,7 +16,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,6 +34,8 @@ class Login:
     expires_at: datetime | None = None
     error: str = ""  # set when the status could not be read at all
     expired: bool = False  # logged in once, but the sign-in has lapsed (the JSON status gives no email then)
+    org_id: str = ""  # the organisation signed in to; one email can sign in to several
+    known_email: str = ""  # the account this home was last seen signed in as (see remember), for --email
 
 
 def _plan(data: dict) -> str:
@@ -112,6 +114,7 @@ def read_login(home: Path, runner: Callable[..., subprocess.CompletedProcess] = 
         expired=expired,
         plan=_plan(data),
         expires_at=_expiry(data.get("loginExpiresAt")),
+        org_id=data.get("orgId") if isinstance(data.get("orgId"), str) else "",
     )
 
 
@@ -163,11 +166,76 @@ def discover_homes() -> list[Path]:
     return found
 
 
-def login_command(home: Path) -> str:
-    """The command that signs this home in, as gh prints `gh auth login`."""
+def login_command(home: Path, email: str = "") -> str:
+    """The command that signs this home in, as gh prints `gh auth login`; with the account's email filled in."""
+    fill = f" --email {email}" if email else ""
     if home.expanduser().resolve() == DEFAULT_CONFIG.resolve():
-        return "claude auth login"
-    return f"CLAUDE_CONFIG_DIR={tilde(home)} claude auth login"
+        return f"claude auth login{fill}"
+    return f"CLAUDE_CONFIG_DIR={tilde(home)} claude auth login{fill}"
+
+
+def login_hint(login: Login) -> str:
+    """login_command for a Login: --email is the account it was last seen with, else the one it shows.
+
+    The remembered one comes first, so a home signed in to the wrong account offers its own account again.
+    """
+    return login_command(login.home, login.known_email or login.email)
+
+
+def account_key(login: Login) -> tuple[str, str] | None:
+    """Which Claude account a signed-in home uses: (email, organisation), or None when not signed in."""
+    if not login.logged_in or not login.email:
+        return None
+    return login.email.lower(), login.org_id
+
+
+def duplicates(logins: list[Login]) -> dict[Path, Path]:
+    """Signed-in homes that use the same account as an earlier home in the list: {later home: first home}."""
+    first: dict[tuple[str, str], Path] = {}
+    found: dict[Path, Path] = {}
+    for login in logins:
+        key = account_key(login)
+        if key is None:
+            continue
+        if key in first:
+            found[login.home] = first[key]
+        else:
+            first[key] = login.home
+    return found
+
+
+def accounts_path() -> Path:
+    return Path.home() / ".cache" / "claude-watch" / "accounts.json"
+
+
+def remember(logins: list[Login], path: Path | None = None) -> list[Login]:
+    """Fill each Login's known_email from, and record new emails to, ~/.cache/claude-watch/accounts.json.
+
+    A home is remembered with the email it shows (signed in, or expired with its email), so after a sign-out the
+    login hint still fills in the right account with --email. A home that duplicates another home's account is
+    never recorded: that is a mistaken sign-in, not the account the home is for. Written only when it changes.
+    """
+    path = path or accounts_path()
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, json.JSONDecodeError:
+        saved = {}
+    saved = saved if isinstance(saved, dict) else {}
+    mistaken = duplicates(logins)
+    changed = False
+    for login in logins:
+        if login.email and login.home not in mistaken and saved.get(str(login.home)) != login.email:
+            saved[str(login.home)] = login.email
+            changed = True
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    return [
+        replace(login, known_email=value) if isinstance(value := saved.get(str(login.home)), str) else login
+        for login in logins
+    ]
 
 
 def tilde(path: Path) -> str:
