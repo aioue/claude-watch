@@ -21,8 +21,8 @@ brew install aioue/tap/claude-watch
 Linux or any other system, with uv or pipx:
 
 ```bash
-uv tool install git+https://github.com/aioue/claude-watch@v1.1.5
-pipx install git+https://github.com/aioue/claude-watch@v1.1.5
+uv tool install git+https://github.com/aioue/claude-watch@v1.2.0
+pipx install git+https://github.com/aioue/claude-watch@v1.2.0
 ```
 
 ## Usage
